@@ -131,6 +131,20 @@ async function applyImport(client: PoolClient, companyId: string, rows: CsvRow[]
   return { batch_id: batch.id, snapshots };
 }
 
+interface RestoreOutcome {
+  task_id: string;
+  status: 'restored' | 'conflict';
+  restored_version?: number;
+}
+
+const snapshotSubquery = `
+  SELECT DISTINCT ON (task_id)
+    task_id, previous_title, previous_completed, previous_version,
+    MAX(imported_version) OVER (PARTITION BY task_id) AS imported_version
+  FROM task_snapshots
+  WHERE batch_id = $1
+  ORDER BY task_id, previous_version`;
+
 interface PreviewEntry {
   task_id: string;
   previous_title: string;
@@ -173,19 +187,108 @@ export function registerImportRoutes(app: FastifyInstance, db: Pool) {
          s.imported_version,
          t.version AS current_version,
          CASE WHEN t.version = s.imported_version THEN 'eligible' ELSE 'conflict' END AS status
-       FROM (
-         SELECT DISTINCT ON (task_id)
-           task_id, previous_title, previous_completed, previous_version,
-           MAX(imported_version) OVER (PARTITION BY task_id) AS imported_version
-         FROM task_snapshots
-         WHERE batch_id = $1
-         ORDER BY task_id, previous_version
-       ) s
+       FROM (${snapshotSubquery}) s
        JOIN tasks t ON t.id = s.task_id AND t.company_id = $2`,
       [request.params.batchId, request.companyId],
     );
 
     return { batch_id: batch.id, tasks: rows };
+  });
+
+  app.post<{ Params: { batchId: string }; Body: { task_ids: string[] } }>('/imports/:batchId/restore', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: { batchId: { type: 'string', format: 'uuid' } },
+        required: ['batchId'],
+      },
+      body: {
+        type: 'object',
+        properties: {
+          task_ids: {
+            type: 'array',
+            items: { type: 'string', format: 'uuid' },
+            minItems: 1,
+          },
+        },
+        required: ['task_ids'],
+        additionalProperties: false,
+      },
+    },
+  }, async (request, reply) => {
+    const { batchId } = request.params;
+    const requestedIds = new Set(request.body.task_ids);
+
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+
+      const { rows: [batch] } = await client.query<{ id: string }>(
+        'SELECT id FROM import_batches WHERE id = $1 AND company_id = $2',
+        [batchId, request.companyId],
+      );
+      if (!batch) {
+        await client.query('ROLLBACK');
+        return reply.code(404).send({ error: 'Import batch not found' });
+      }
+
+      const { rows: snapshots } = await client.query<{
+        task_id: string;
+        previous_title: string;
+        previous_completed: boolean;
+        imported_version: number;
+      }>(
+        `SELECT s.task_id, s.previous_title, s.previous_completed, s.imported_version
+         FROM (${snapshotSubquery}) s
+         JOIN tasks t ON t.id = s.task_id AND t.company_id = $2`,
+        [batchId, request.companyId],
+      );
+
+      const snapshotMap = new Map(snapshots.map((s) => [s.task_id, s]));
+      for (const id of requestedIds) {
+        if (!snapshotMap.has(id)) {
+          await client.query('ROLLBACK');
+          return reply.code(400).send({ error: `Task ${id} is not in this import batch.` });
+        }
+      }
+
+      const outcomes: RestoreOutcome[] = [];
+
+      for (const id of requestedIds) {
+        const snap = snapshotMap.get(id)!;
+        const { rows: [updated] } = await client.query<{ version: number }>(
+          `UPDATE tasks
+           SET title = $3, completed = $4, version = version + 1
+           WHERE company_id = $1 AND id = $2 AND version = $5
+           RETURNING version`,
+          [request.companyId, id, snap.previous_title, snap.previous_completed, snap.imported_version],
+        );
+
+        if (updated) {
+          await client.query(
+            `INSERT INTO restore_outcomes (batch_id, task_id, status, restored_version)
+             VALUES ($1, $2, 'restored', $3)`,
+            [batchId, id, updated.version],
+          );
+          outcomes.push({ task_id: id, status: 'restored', restored_version: updated.version });
+        } else {
+          await client.query(
+            `INSERT INTO restore_outcomes (batch_id, task_id, status)
+             VALUES ($1, $2, 'conflict')`,
+            [batchId, id],
+          );
+          outcomes.push({ task_id: id, status: 'conflict' });
+        }
+      }
+
+      await client.query('COMMIT');
+      return reply.code(200).send({ batch_id: batchId, outcomes });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   });
 
   app.post('/imports', async (request, reply) => {
