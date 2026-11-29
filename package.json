@@ -1,0 +1,22 @@
+{
+  "name": "tenant-restore",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "db:migrate": "node dist/src/migrate.js"
+  },
+  "dependencies": {
+    "fastify": "^5.11.3",
+    "pg": "^8.22.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "@types/pg": "^8.21.0",
+    "typescript": "~5.9.3"
+  }
+}
