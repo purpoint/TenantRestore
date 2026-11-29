@@ -303,6 +303,103 @@ export function registerImportRoutes(app: FastifyInstance, db: Pool) {
     }
   });
 
+  app.post<{ Params: { batchId: string }; Body: { task_ids: string[] } }>('/imports/:batchId/restore-jobs', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: { batchId: { type: 'string', format: 'uuid' } },
+        required: ['batchId'],
+      },
+      body: {
+        type: 'object',
+        properties: {
+          task_ids: {
+            type: 'array',
+            items: { type: 'string', format: 'uuid' },
+            minItems: 1,
+          },
+        },
+        required: ['task_ids'],
+        additionalProperties: false,
+      },
+    },
+  }, async (request, reply) => {
+    const { batchId } = request.params;
+    const approvedIds = [...new Set(request.body.task_ids.map((id) => id.toLowerCase()))];
+
+    const { rows: [batch] } = await db.query<{ id: string }>(
+      'SELECT id FROM import_batches WHERE id = $1 AND company_id = $2',
+      [batchId, request.companyId],
+    );
+    if (!batch) {
+      return reply.code(404).send({ error: 'Import batch not found' });
+    }
+
+    const { rows: snapshots } = await db.query<{ task_id: string }>(
+      `SELECT s.task_id FROM (${snapshotSubquery}) s
+       JOIN tasks t ON t.id = s.task_id AND t.company_id = $2`,
+      [batchId, request.companyId],
+    );
+    const batchTaskIds = new Set(snapshots.map((s) => s.task_id));
+    for (const id of approvedIds) {
+      if (!batchTaskIds.has(id)) {
+        return reply.code(400).send({ error: `Task ${id} is not in this import batch.` });
+      }
+    }
+
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [job] } = await client.query<{ id: string }>(
+        'INSERT INTO restore_jobs (batch_id, company_id) VALUES ($1, $2) RETURNING id',
+        [batchId, request.companyId],
+      );
+      for (const taskId of approvedIds) {
+        await client.query(
+          'INSERT INTO restore_job_items (job_id, task_id) VALUES ($1, $2)',
+          [job.id, taskId],
+        );
+      }
+      await client.query('COMMIT');
+      return reply.code(201).send({ job_id: job.id, batch_id: batchId, status: 'pending', items: approvedIds.length });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
+
+  app.get<{ Params: { batchId: string; jobId: string } }>('/imports/:batchId/restore-jobs/:jobId', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: {
+          batchId: { type: 'string', format: 'uuid' },
+          jobId: { type: 'string', format: 'uuid' },
+        },
+        required: ['batchId', 'jobId'],
+      },
+    },
+  }, async (request, reply) => {
+    const { rows: [job] } = await db.query<{ id: string; status: string }>(
+      'SELECT id, status FROM restore_jobs WHERE id = $1 AND batch_id = $2 AND company_id = $3',
+      [request.params.jobId, request.params.batchId, request.companyId],
+    );
+    if (!job) {
+      return reply.code(404).send({ error: 'Restore job not found' });
+    }
+
+    const { rows: items } = await db.query<{
+      task_id: string; status: string; restored_version: number | null;
+    }>(
+      'SELECT task_id, status, restored_version FROM restore_job_items WHERE job_id = $1 ORDER BY task_id',
+      [job.id],
+    );
+
+    return { job_id: job.id, status: job.status, items };
+  });
+
   app.post('/imports', async (request, reply) => {
     if (typeof request.body !== 'string') {
       return reply.code(400).send({ error: 'Send a text/csv body.' });
