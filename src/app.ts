@@ -10,11 +10,12 @@ export function buildApp(db: Pool, logger = false) {
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
   });
 
-  app.decorateRequest('companyId');
-  app.addHook('onRequest', authenticateLocalIdentity(db));
-
-  registerTaskRoutes(app, db);
-  registerImportRoutes(app, db);
+  app.register(async (api) => {
+    api.decorateRequest('companyId');
+    api.addHook('onRequest', authenticateLocalIdentity(db));
+    registerTaskRoutes(api, db);
+    registerImportRoutes(api, db);
+  });
 
   return app;
 }

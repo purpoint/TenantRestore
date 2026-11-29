@@ -1,4 +1,5 @@
 import { buildApp } from './app';
+import { registerDashboard } from './dashboard';
 import { openDatabase } from './db';
 
 async function main() {
@@ -13,6 +14,7 @@ async function main() {
 
   const db = openDatabase();
   const app = buildApp(db, true);
+  registerDashboard(app);
   app.addHook('onClose', () => db.end());
 
   try {

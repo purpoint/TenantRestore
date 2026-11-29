@@ -27,6 +27,12 @@ LOCAL_AUTH=1 npm start
 
 The server listens on `127.0.0.1:3000` by default. Set `PORT` to use another port. Local authentication is for development and uses these seeded companies.
 
+### Dashboard
+
+Open [the local dashboard](http://127.0.0.1:3000/) and select **Run guided demo**. The dashboard opens without a sign-in screen and supplies the selected local company's demo token to the API. The demo creates two tasks, imports changes to both, and edits one afterward. In **Review**, select the eligible task and click **Restore selected**. In **Result**, use **Check company isolation** to see what happens when the other demo company tries to open the batch.
+
+For your own test, create a task in **Company tasks**, use its ID in the CSV, then paste or choose the file in **Import**. Expand **Open an existing batch** to look up a batch from a terminal import.
+
 | Company | Bearer token |
 | --- | --- |
 | Acme | `local-acme-task-token` |
