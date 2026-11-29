@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool } from 'pg';
 import { openDatabase } from './db';
 
@@ -8,6 +9,17 @@ const snapshotSubquery = `
   FROM task_snapshots
   WHERE batch_id = $1
   ORDER BY task_id, previous_version`;
+
+async function completeJobIfDone(db: Pool, jobId: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE restore_jobs SET status = 'completed'
+     WHERE id = $1 AND NOT EXISTS (
+       SELECT 1 FROM restore_job_items WHERE job_id = $1 AND status = 'pending'
+     )`,
+    [jobId],
+  );
+  return rowCount === 1;
+}
 
 export async function runRestoreWorker(db: Pool, jobId: string, limit = Infinity): Promise<number> {
   const { rows: [job] } = await db.query<{
@@ -37,9 +49,7 @@ export async function runRestoreWorker(db: Pool, jobId: string, limit = Infinity
   );
   const snapshotMap = new Map(snapshots.map((s) => [s.task_id, s]));
 
-  let processed = 0;
-
-  while (processed < limit) {
+  async function processNextItem(): Promise<boolean> {
     const client = await db.connect();
     try {
       await client.query('BEGIN');
@@ -54,54 +64,33 @@ export async function runRestoreWorker(db: Pool, jobId: string, limit = Infinity
 
       if (!item) {
         await client.query('ROLLBACK');
-        break;
+        return false;
       }
 
       const snap = snapshotMap.get(item.task_id);
-      if (!snap) {
-        await client.query(
-          "UPDATE restore_job_items SET status = 'conflict' WHERE id = $1",
-          [item.id],
+      let restoredVersion: number | null = null;
+      if (snap) {
+        const { rows: [updated] } = await client.query<{ version: number }>(
+          `UPDATE tasks
+           SET title = $3, completed = $4, version = version + 1
+           WHERE company_id = $1 AND id = $2 AND version = $5
+           RETURNING version`,
+          [job.company_id, item.task_id, snap.previous_title, snap.previous_completed, snap.imported_version],
         );
-        await client.query(
-          "INSERT INTO restore_outcomes (batch_id, task_id, status) VALUES ($1, $2, 'conflict')",
-          [job.batch_id, item.task_id],
-        );
-        await client.query('COMMIT');
-        processed++;
-        continue;
+        restoredVersion = updated?.version ?? null;
       }
 
-      const { rows: [updated] } = await client.query<{ version: number }>(
-        `UPDATE tasks
-         SET title = $3, completed = $4, version = version + 1
-         WHERE company_id = $1 AND id = $2 AND version = $5
-         RETURNING version`,
-        [job.company_id, item.task_id, snap.previous_title, snap.previous_completed, snap.imported_version],
+      const status = restoredVersion === null ? 'conflict' : 'restored';
+      await client.query(
+        'UPDATE restore_job_items SET status = $2, restored_version = $3 WHERE id = $1',
+        [item.id, status, restoredVersion],
       );
-
-      if (updated) {
-        await client.query(
-          "UPDATE restore_job_items SET status = 'restored', restored_version = $2 WHERE id = $1",
-          [item.id, updated.version],
-        );
-        await client.query(
-          "INSERT INTO restore_outcomes (batch_id, task_id, status, restored_version) VALUES ($1, $2, 'restored', $3)",
-          [job.batch_id, item.task_id, updated.version],
-        );
-      } else {
-        await client.query(
-          "UPDATE restore_job_items SET status = 'conflict' WHERE id = $1",
-          [item.id],
-        );
-        await client.query(
-          "INSERT INTO restore_outcomes (batch_id, task_id, status) VALUES ($1, $2, 'conflict')",
-          [job.batch_id, item.task_id],
-        );
-      }
-
+      await client.query(
+        'INSERT INTO restore_outcomes (batch_id, task_id, status, restored_version) VALUES ($1, $2, $3, $4)',
+        [job.batch_id, item.task_id, status, restoredVersion],
+      );
       await client.query('COMMIT');
-      processed++;
+      return true;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -110,14 +99,23 @@ export async function runRestoreWorker(db: Pool, jobId: string, limit = Infinity
     }
   }
 
-  const { rows: [remaining] } = await db.query<{ count: string }>(
-    "SELECT count(*) FROM restore_job_items WHERE job_id = $1 AND status = 'pending'",
-    [jobId],
-  );
-  if (remaining.count === '0') {
-    await db.query("UPDATE restore_jobs SET status = 'completed' WHERE id = $1", [jobId]);
+  const initialRetryMs = 25;
+  let retryMs = initialRetryMs;
+  let processed = 0;
+  while (processed < limit) {
+    if (await processNextItem()) {
+      processed++;
+      retryMs = initialRetryMs;
+      continue;
+    }
+
+    // A pending item may be locked by another worker. Retry without holding a connection.
+    if (await completeJobIfDone(db, jobId)) return processed;
+    await delay(retryMs);
+    retryMs = Math.min(retryMs * 2, 250);
   }
 
+  await completeJobIfDone(db, jobId);
   return processed;
 }
 

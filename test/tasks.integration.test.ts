@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { buildApp } from '../src/app';
 import { migrate } from '../src/migrate';
@@ -753,6 +754,87 @@ test('competing workers do not process the same item twice', async () => {
   const tasks = await listTasks('acme');
   assert.equal(tasks.find(({ id }) => id === task1.id)!.version, 3);
   assert.equal(tasks.find(({ id }) => id === task2.id)!.version, 3);
+});
+
+test('workers wait while the last pending item is locked', async (t) => {
+  for (const action of ['rollback', 'commit'] as const) {
+    await t.test(`the competing worker handles lock-holder ${action}`, async () => {
+      const task = await createTask('acme', 'Before locked restore');
+      const imported = await importCsv('acme', `task_id,title\n${task.id},Imported`);
+      assert.equal(imported.statusCode, 201, imported.body);
+      const batchId = imported.json<ImportResult>().batch_id;
+      const queued = await createJob('acme', batchId, [task.id]);
+      assert.equal(queued.statusCode, 201, queued.body);
+      const jobId = queued.json<JobResult>().job_id;
+
+      const applicationName = `${schema}_${action}`;
+      const workerDb = new Pool({
+        connectionString,
+        application_name: applicationName,
+        options: `-c search_path=${schema}`,
+        max: 1,
+      });
+      const lockHolder = await db.connect();
+      let worker: Promise<number> | undefined;
+      let transactionOpen = false;
+      try {
+        await lockHolder.query('BEGIN');
+        transactionOpen = true;
+        await lockHolder.query('SELECT id FROM restore_job_items WHERE job_id = $1 FOR UPDATE', [jobId]);
+
+        let exited = false;
+        worker = runRestoreWorker(workerDb, jobId).finally(() => { exited = true; });
+        void worker.catch(() => {});
+        let checkedPending = false;
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const { rowCount } = await admin.query(
+            `SELECT 1 FROM pg_stat_activity
+             WHERE application_name = $1 AND state = 'idle' AND query LIKE '%restore_job_items%'`,
+            [applicationName],
+          );
+          if (rowCount) {
+            checkedPending = true;
+            break;
+          }
+          await delay(10);
+        }
+        assert.ok(checkedPending, 'worker reached the pending-item check while the lock was held');
+        assert.equal(exited, false, 'worker stayed active while the item was locked');
+
+        if (action === 'commit') {
+          await lockHolder.query('UPDATE tasks SET title = $2, version = 3 WHERE id = $1', [task.id, task.title]);
+          await lockHolder.query(
+            "UPDATE restore_job_items SET status = 'restored', restored_version = 3 WHERE job_id = $1",
+            [jobId],
+          );
+          await lockHolder.query(
+            "INSERT INTO restore_outcomes (batch_id, task_id, status, restored_version) VALUES ($1, $2, 'restored', 3)",
+            [batchId, task.id],
+          );
+        }
+        await lockHolder.query(action);
+        transactionOpen = false;
+
+        assert.equal(await worker, action === 'rollback' ? 1 : 0);
+        const done = await getJobStatus('acme', batchId, jobId);
+        assert.equal(done.statusCode, 200, done.body);
+        assert.equal(done.json<JobStatus>().status, 'completed');
+        assert.deepEqual(done.json<JobStatus>().items, [
+          { task_id: task.id, status: 'restored', restored_version: 3 },
+        ]);
+        const { rows } = await db.query('SELECT status FROM restore_outcomes WHERE batch_id = $1', [batchId]);
+        assert.deepEqual(rows, [{ status: 'restored' }]);
+      } finally {
+        if (transactionOpen) await lockHolder.query('ROLLBACK');
+        lockHolder.release();
+        try {
+          await worker;
+        } finally {
+          await workerDb.end();
+        }
+      }
+    });
+  }
 });
 
 test('worker records conflict when task was edited before processing', async () => {
