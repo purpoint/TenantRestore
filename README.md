@@ -131,7 +131,7 @@ The integration suite connects to real PostgreSQL. The test role needs permissio
 
 ## Benchmark
 
-The benchmark seeds 50 companies and 10,000 tasks for one target company, imports all tasks via CSV, edits 500 to create conflicts, runs the restore preview, queues a restore job, interrupts and resumes the worker, and verifies correctness, isolation, and crash safety.
+The benchmark seeds 50 companies in a temporary schema, with 10,000 Acme tasks and 9,800 tasks across the other companies. It uses the app's bearer authentication to import the Acme tasks, edit 500 to create conflicts, preview the restore, and queue a job. The benchmark drops its schema when finished.
 
 ```sh
 export TEST_DATABASE_URL=postgresql://localhost:5432/tenantrestore_test
@@ -142,16 +142,16 @@ npm run test:bench
 
 | Operation | Time | Detail |
 | --- | --- | --- |
-| CSV import | 1,081 ms | 10,000 tasks in one transaction |
+| CSV import | 1,090 ms | 10,000 tasks in one transaction |
 | Restore preview | 13 ms | 10,000 tasks, 9,500 eligible + 500 conflict |
-| Queue job | 465 ms | 10,000 items |
-| Worker | 3,149 ms | 9,900 items after 100-item interruption |
+| Queue job | 459 ms | 10,000 items |
+| Resumed worker | 2,469 ms | Process startup and 9,900 remaining items |
 
 The benchmark verifies:
 
 - All 9,500 eligible tasks restored to pre-import values with exactly one version increment.
 - All 500 edited tasks recorded as conflicts with newer values preserved.
-- Interrupted worker resumes without restoring already-processed tasks.
-- In-progress transaction rolls back cleanly on worker crash.
-- Another company gets 404 for the target batch, job, and queue.
-- All 49 bystander companies' 9,800 tasks remain at version 1.
+- A real worker is killed after 100 restores commit and while the next restore has uncommitted task and progress updates. A fresh worker resumes the same job and processes only the remaining 9,900 items.
+- PostgreSQL contains exactly one terminal outcome per approved task ID.
+- Globex receives 404 for Acme's batch, job, and queue requests.
+- Every task in the other 49 companies keeps its exact title, completion flag, and version.

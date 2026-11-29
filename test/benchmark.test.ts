@@ -1,357 +1,341 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { after, before, test } from 'node:test';
-import Fastify from 'fastify';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
-import { registerImportRoutes } from '../src/imports.js';
+import { buildApp } from '../src/app.js';
 import { migrate } from '../src/migrate.js';
-import { registerTaskRoutes } from '../src/tasks.js';
-import { runRestoreWorker } from '../src/worker.js';
+import { localIdentities, seedLocalCompanies } from '../src/seed.js';
 
 const COMPANY_COUNT = 50;
 const TASK_COUNT = 10_000;
+const BYSTANDER_TASKS_PER_COMPANY = 200;
 const CONFLICT_COUNT = 500;
+const RESTORES_BEFORE_CRASH = 100;
 
 const connectionString = process.env.TEST_DATABASE_URL;
 if (!connectionString) {
   throw new Error('Set TEST_DATABASE_URL to a PostgreSQL test database.');
 }
 
+const workerDatabase = new URL(connectionString);
 const schema = 'bench_' + randomUUID().replaceAll('-', '');
 const admin = new Pool({ connectionString });
 const db = new Pool({ connectionString, options: `-c search_path=${schema}` });
+const app = buildApp(db);
+let schemaCreated = false;
+let targetCompanyId: string;
 
-interface Company { id: string; slug: string; token: string }
+interface Task {
+  id: string;
+  company_id: string;
+  title: string;
+  completed: boolean;
+  version: number;
+}
 
-const companies: Company[] = [];
-let targetCompany: Company;
+interface Outcome {
+  task_id: string;
+  status: 'restored' | 'conflict';
+  restored_version: number | null;
+}
+
+function headers(company: keyof typeof localIdentities) {
+  return { authorization: `Bearer ${localIdentities[company].token}` };
+}
 
 before(async () => {
   await admin.query(`CREATE SCHEMA "${schema}"`);
+  schemaCreated = true;
   await migrate(db);
+  await seedLocalCompanies(db);
 
-  for (let i = 0; i < COMPANY_COUNT; i++) {
-    const slug = `bench-co-${i}`;
-    const { rows: [row] } = await db.query<{ id: string }>(
-      'INSERT INTO companies (slug, name) VALUES ($1, $2) RETURNING id',
-      [slug, `Bench Company ${i}`],
-    );
-    companies.push({ id: row.id, slug, token: `bench-token-${i}` });
-  }
-  targetCompany = companies[0];
+  const { rows: [acme] } = await db.query<{ id: string }>(
+    "SELECT id FROM companies WHERE slug = 'acme'",
+  );
+  targetCompanyId = acme.id;
 
-  // Seed tasks for all 50 companies (200 each = 10,000 total across bystanders,
-  // plus 10,000 for the target).
-  const batchSize = 500;
-  for (let offset = 0; offset < TASK_COUNT; offset += batchSize) {
-    const count = Math.min(batchSize, TASK_COUNT - offset);
-    const values: string[] = [];
-    const params: unknown[] = [];
-    for (let i = 0; i < count; i++) {
-      const p = i * 2;
-      values.push(`($${p + 1}, $${p + 2})`);
-      params.push(targetCompany.id, `Target task ${offset + i}`);
-    }
-    await db.query(
-      `INSERT INTO tasks (company_id, title) VALUES ${values.join(',')}`,
-      params,
-    );
-  }
-
-  // Seed 200 tasks per bystander company.
-  for (let c = 1; c < COMPANY_COUNT; c++) {
-    const values: string[] = [];
-    const params: unknown[] = [];
-    for (let i = 0; i < 200; i++) {
-      const p = i * 2;
-      values.push(`($${p + 1}, $${p + 2})`);
-      params.push(companies[c].id, `Bystander ${c} task ${i}`);
-    }
-    await db.query(
-      `INSERT INTO tasks (company_id, title) VALUES ${values.join(',')}`,
-      params,
-    );
-  }
+  await db.query(
+    `INSERT INTO companies (slug, name)
+     SELECT 'bench-co-' || n, 'Bench Company ' || n FROM generate_series(1, $1::int) n`,
+    [COMPANY_COUNT - Object.keys(localIdentities).length],
+  );
+  await db.query(
+    `INSERT INTO tasks (company_id, title, completed)
+     SELECT id, 'Target task ' || n, n % 2 = 0 FROM companies
+     CROSS JOIN generate_series(1, $2::int) n WHERE id = $1`,
+    [targetCompanyId, TASK_COUNT],
+  );
+  await db.query(
+    `INSERT INTO tasks (company_id, title, completed)
+     SELECT id, slug || ' task ' || n, n % 2 = 0 FROM companies
+     CROSS JOIN generate_series(1, $2::int) n WHERE id <> $1`,
+    [targetCompanyId, BYSTANDER_TASKS_PER_COMPANY],
+  );
 });
 
 after(async () => {
   try {
+    await app.close();
     await db.end();
-    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    if (schemaCreated) await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
   } finally {
     await admin.end();
   }
 });
 
-test('benchmark: 10,000-task import, preview, and restore with 50 companies', async (t) => {
-  const pgVersion = (await db.query<{ version: string }>('SELECT version()')).rows[0].version;
-  const timings: Record<string, number> = {};
-
-  const benchApp = Fastify();
-  benchApp.addHook('onRequest', async (request, reply) => {
-    const companyId = request.headers['x-company-id'] as string | undefined;
-    if (!companyId) return reply.code(401).send({ error: 'Unauthorized' });
-    request.companyId = companyId;
+function startWorker(jobId: string, applicationName: string) {
+  const url = new URL(workerDatabase);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  url.searchParams.set('application_name', applicationName);
+  const child = spawn(process.execPath, [resolve(__dirname, '../src/worker.js'), jobId], {
+    env: { ...process.env, DATABASE_URL: url.href },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  registerTaskRoutes(benchApp, db);
-  registerImportRoutes(benchApp, db);
-
-  function h(company: Company) {
-    return { 'x-company-id': company.id };
-  }
-
-  // Fetch all target tasks.
-  const { rows: targetTasks } = await db.query<{ id: string; title: string; version: number }>(
-    'SELECT id, title, version FROM tasks WHERE company_id = $1 ORDER BY id',
-    [targetCompany.id],
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+    (resolveExit, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolveExit({ code, signal, stdout, stderr }));
+    },
   );
-  assert.equal(targetTasks.length, TASK_COUNT);
+  return { child, exited };
+}
 
-  // --- Import 10,000 tasks via CSV ---
-  const csvLines = ['task_id,title,completed'];
-  for (const task of targetTasks) {
-    csvLines.push(`${task.id},Imported ${task.title},true`);
-  }
-  const csvBody = csvLines.join('\n');
-
-  const importStart = performance.now();
-  const importRes = await benchApp.inject({
-    method: 'POST',
-    url: '/imports',
-    headers: { ...h(targetCompany), 'content-type': 'text/csv' },
-    payload: csvBody,
-  });
-  timings['import_ms'] = Math.round(performance.now() - importStart);
-  assert.equal(importRes.statusCode, 201, importRes.body);
-  const { batch_id: batchId, snapshots } = importRes.json<{
-    batch_id: string;
-    snapshots: Array<{ task_id: string; imported_version: number }>;
-  }>();
-  assert.equal(snapshots.length, TASK_COUNT);
-
-  // --- Edit CONFLICT_COUNT tasks to create conflicts ---
-  const editedTaskIds = targetTasks.slice(0, CONFLICT_COUNT).map((t) => t.id);
-  for (let i = 0; i < editedTaskIds.length; i += 500) {
-    const chunk = editedTaskIds.slice(i, i + 500);
-    const values = chunk.map((_, j) => `($${j * 2 + 1}::uuid, $${j * 2 + 2})`);
-    const params = chunk.flatMap((id, j) => [id, `Post-import edit ${j}`]);
-    await db.query(
-      `UPDATE tasks SET title = v.title, version = version + 1
-       FROM (VALUES ${values.join(',')}) AS v(id, title)
-       WHERE tasks.id = v.id AND tasks.company_id = $${params.length + 1}`,
-      [...params, targetCompany.id],
+async function waitForWorkerLock(applicationName: string, worker: ReturnType<typeof startWorker>) {
+  const deadline = performance.now() + 10_000;
+  while (performance.now() < deadline) {
+    const { rows: [backend] } = await admin.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity
+       WHERE application_name = $1 AND wait_event_type = 'Lock' AND wait_event = 'advisory'`,
+      [applicationName],
     );
-  }
-
-  // --- Preview ---
-  const previewStart = performance.now();
-  const previewRes = await benchApp.inject({
-    method: 'GET',
-    url: `/imports/${batchId}/restore-preview`,
-    headers: h(targetCompany),
-  });
-  timings['preview_ms'] = Math.round(performance.now() - previewStart);
-  assert.equal(previewRes.statusCode, 200, previewRes.body);
-  const preview = previewRes.json<{
-    tasks: Array<{ task_id: string; status: string }>;
-  }>();
-  assert.equal(preview.tasks.length, TASK_COUNT);
-
-  const eligibleIds = preview.tasks.filter((t) => t.status === 'eligible').map((t) => t.task_id);
-  const conflictIds = preview.tasks.filter((t) => t.status === 'conflict').map((t) => t.task_id);
-  assert.equal(eligibleIds.length, TASK_COUNT - CONFLICT_COUNT);
-  assert.equal(conflictIds.length, CONFLICT_COUNT);
-
-  // Every edited task should show as conflict.
-  const editedSet = new Set(editedTaskIds);
-  for (const id of conflictIds) {
-    assert.ok(editedSet.has(id), `Conflict ${id} not in edited set`);
-  }
-
-  // --- Queue restore job ---
-  const allTaskIds = targetTasks.map((t) => t.id);
-  const queueStart = performance.now();
-  const jobRes = await benchApp.inject({
-    method: 'POST',
-    url: `/imports/${batchId}/restore-jobs`,
-    headers: h(targetCompany),
-    payload: { task_ids: allTaskIds },
-  });
-  timings['queue_ms'] = Math.round(performance.now() - queueStart);
-  assert.equal(jobRes.statusCode, 201, jobRes.body);
-  const { job_id: jobId } = jobRes.json<{ job_id: string }>();
-
-  // --- Interrupt and resume ---
-  await t.test('interrupted worker resumes correctly', async () => {
-    const firstRun = await runRestoreWorker(db, jobId, 100);
-    assert.equal(firstRun, 100);
-
-    const midStatus = await benchApp.inject({
-      method: 'GET',
-      url: `/imports/${batchId}/restore-jobs/${jobId}`,
-      headers: h(targetCompany),
-    });
-    assert.equal(midStatus.json<{ status: string }>().status, 'running');
-    const items = midStatus.json<{ items: Array<{ status: string }> }>().items;
-    const processed = items.filter((i) => i.status !== 'pending').length;
-    assert.equal(processed, 100);
-    const pending = items.filter((i) => i.status === 'pending').length;
-    assert.equal(pending, TASK_COUNT - 100);
-  });
-
-  await t.test('in-progress transaction rolls back on interruption', async () => {
-    // Simulate: start processing, hold a lock, abort the client.
-    const interruptPool = new Pool({
-      connectionString,
-      options: `-c search_path=${schema}`,
-      max: 1,
-    });
-    const client = await interruptPool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows } = await client.query<{ id: string; task_id: string }>(
-        `SELECT id, task_id FROM restore_job_items
-         WHERE job_id = $1 AND status = 'pending'
-         ORDER BY task_id LIMIT 1
-         FOR UPDATE`,
-        [jobId],
-      );
-      assert.ok(rows.length > 0, 'should have pending items');
-      const lockedItemId = rows[0].id;
-      const lockedTaskId = rows[0].task_id;
-
-      // Simulate crash: rollback without finishing.
-      await client.query('ROLLBACK');
-
-      // The item should still be pending.
-      const { rows: [check] } = await db.query<{ status: string }>(
-        'SELECT status FROM restore_job_items WHERE id = $1',
-        [lockedItemId],
-      );
-      assert.equal(check.status, 'pending', 'rolled-back item stays pending');
-
-      // The task version should be unchanged from what it was.
-      const { rows: [taskCheck] } = await db.query<{ version: number }>(
-        'SELECT version FROM tasks WHERE id = $1',
-        [lockedTaskId],
-      );
-      // After import, version is 2 (or 3 if edited). Either way it shouldn't have
-      // an extra increment from the rolled-back transaction.
-      assert.ok(taskCheck.version <= 3, 'task version not incremented by rolled-back txn');
-    } finally {
-      client.release();
-      await interruptPool.end();
+    if (backend) return backend.pid;
+    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
+      const result = await worker.exited;
+      assert.fail(`Worker exited before its restore reached the crash gate: ${result.stderr}`);
     }
-  });
-
-  // --- Complete the worker ---
-  const workerStart = performance.now();
-  const remaining = await runRestoreWorker(db, jobId);
-  timings['worker_ms'] = Math.round(performance.now() - workerStart);
-  assert.equal(remaining, TASK_COUNT - 100);
-
-  // --- Verify outcomes ---
-  const finalStatus = await benchApp.inject({
-    method: 'GET',
-    url: `/imports/${batchId}/restore-jobs/${jobId}`,
-    headers: h(targetCompany),
-  });
-  const final = finalStatus.json<{
-    status: string;
-    items: Array<{ task_id: string; status: string; restored_version: number | null }>;
-  }>();
-  assert.equal(final.status, 'completed');
-  assert.equal(final.items.length, TASK_COUNT);
-
-  const restored = final.items.filter((i) => i.status === 'restored');
-  const conflicts = final.items.filter((i) => i.status === 'conflict');
-  timings['restored_count'] = restored.length;
-  timings['conflict_count'] = conflicts.length;
-  assert.equal(restored.length, TASK_COUNT - CONFLICT_COUNT);
-  assert.equal(conflicts.length, CONFLICT_COUNT);
-
-  // Every restored task has exactly one version increment.
-  for (const item of restored) {
-    assert.equal(item.restored_version, 3);
+    await delay(20);
   }
+  assert.fail('Timed out waiting for the worker to reach the crash gate');
+}
 
-  // Eligible tasks returned to pre-import values.
-  const { rows: restoredTasks } = await db.query<{ id: string; title: string; completed: boolean; version: number }>(
-    'SELECT id, title, completed, version FROM tasks WHERE company_id = $1 AND id = ANY($2::uuid[])',
-    [targetCompany.id, restored.map((i) => i.task_id)],
-  );
-  for (const task of restoredTasks) {
-    assert.ok(task.title.startsWith('Target task'), `Restored task title: ${task.title}`);
-    assert.equal(task.completed, false);
-    assert.equal(task.version, 3);
-  }
-
-  // Conflicted tasks kept their post-import edit.
-  const { rows: conflictedTasks } = await db.query<{ id: string; title: string; version: number }>(
-    'SELECT id, title, version FROM tasks WHERE company_id = $1 AND id = ANY($2::uuid[])',
-    [targetCompany.id, conflicts.map((i) => i.task_id)],
-  );
-  for (const task of conflictedTasks) {
-    assert.ok(task.title.startsWith('Post-import edit'), `Conflict task title: ${task.title}`);
-    assert.equal(task.version, 3);
-  }
-
-  // Exactly one outcome per task in restore_outcomes.
-  const { rows: outcomes } = await db.query<{ count: string }>(
-    'SELECT count(*) FROM restore_outcomes WHERE batch_id = $1',
+async function batchOutcomes(batchId: string) {
+  const { rows } = await db.query<Outcome>(
+    'SELECT task_id, status, restored_version FROM restore_outcomes WHERE batch_id = $1 ORDER BY task_id',
     [batchId],
   );
-  assert.equal(Number(outcomes[0].count), TASK_COUNT);
+  return rows;
+}
 
-  // --- Cross-company isolation ---
-  await t.test('another company gets 404 for the target batch and job', async () => {
-    const bystander = companies[1];
+async function companyTasks(companyId: string) {
+  const { rows } = await db.query<Task>(
+    'SELECT id, company_id, title, completed, version FROM tasks WHERE company_id = $1 ORDER BY id',
+    [companyId],
+  );
+  return rows;
+}
 
-    const previewRes = await benchApp.inject({
-      method: 'GET',
-      url: `/imports/${batchId}/restore-preview`,
-      headers: h(bystander),
-    });
-    assert.equal(previewRes.statusCode, 404);
+async function bystanderTasks() {
+  const { rows } = await db.query<Task>(
+    'SELECT id, company_id, title, completed, version FROM tasks WHERE company_id <> $1 ORDER BY id',
+    [targetCompanyId],
+  );
+  return rows;
+}
 
-    const jobStatusRes = await benchApp.inject({
-      method: 'GET',
-      url: `/imports/${batchId}/restore-jobs/${jobId}`,
-      headers: h(bystander),
-    });
-    assert.equal(jobStatusRes.statusCode, 404);
+test('benchmark: 10,000-task import, preview, and restore with 50 companies', async (t) => {
+  const { rows: [database] } = await db.query<{ version: string }>('SELECT version()');
+  const { rows: [fixture] } = await db.query<{ count: number }>('SELECT count(*)::int AS count FROM companies');
+  assert.equal(fixture.count, COMPANY_COUNT);
+  const targetTasks = await companyTasks(targetCompanyId);
+  const bystandersBefore = await bystanderTasks();
+  assert.equal(targetTasks.length, TASK_COUNT);
+  assert.equal(bystandersBefore.length, (COMPANY_COUNT - 1) * BYSTANDER_TASKS_PER_COMPANY);
 
-    const queueRes = await benchApp.inject({
-      method: 'POST',
-      url: `/imports/${batchId}/restore-jobs`,
-      headers: h(bystander),
-      payload: { task_ids: [targetTasks[0].id] },
-    });
-    assert.equal(queueRes.statusCode, 404);
+  const csvBody = [
+    'task_id,title,completed',
+    ...targetTasks.map((task) => `${task.id},Imported ${task.title},true`),
+  ].join('\n');
+  const importStarted = performance.now();
+  const imported = await app.inject({
+    method: 'POST',
+    url: '/imports',
+    headers: { ...headers('acme'), 'content-type': 'text/csv' },
+    payload: csvBody,
   });
+  const importMs = Math.round(performance.now() - importStarted);
+  assert.equal(imported.statusCode, 201, imported.body);
+  const { batch_id: batchId, snapshots } = imported.json<{ batch_id: string; snapshots: unknown[] }>();
+  assert.equal(snapshots.length, TASK_COUNT);
 
-  await t.test('all 49 bystander companies\' tasks are unchanged', async () => {
-    for (let c = 1; c < COMPANY_COUNT; c++) {
-      const { rows } = await db.query<{ count: string; version_sum: string }>(
-        'SELECT count(*) AS count, sum(version) AS version_sum FROM tasks WHERE company_id = $1',
-        [companies[c].id],
-      );
-      assert.equal(rows[0].count, '200', `Company ${c} task count`);
-      assert.equal(rows[0].version_sum, '200', `Company ${c} all at version 1`);
+  // Keep the first tasks in claim order eligible, including the uncommitted restore we interrupt.
+  const editedTitles = new Map(targetTasks.slice(-CONFLICT_COUNT).map((task, index) => [
+    task.id, `Post-import edit ${index}`,
+  ]));
+  for (const [id, title] of editedTitles) {
+    const edited = await app.inject({
+      method: 'PATCH', url: `/tasks/${id}`, headers: headers('acme'), payload: { title },
+    });
+    assert.equal(edited.statusCode, 200, edited.body);
+  }
+  const expectedOutcomes = targetTasks.map<Outcome>(({ id }) => ({
+    task_id: id,
+    status: editedTitles.has(id) ? 'conflict' : 'restored',
+    restored_version: editedTitles.has(id) ? null : 3,
+  }));
+
+  const previewUrl = `/imports/${batchId}/restore-preview`;
+  const previewStarted = performance.now();
+  const previewResponse = await app.inject({ method: 'GET', url: previewUrl, headers: headers('acme') });
+  const previewMs = Math.round(performance.now() - previewStarted);
+  assert.equal(previewResponse.statusCode, 200, previewResponse.body);
+  const { tasks: preview } = previewResponse.json<{
+    tasks: Array<{ task_id: string; status: 'eligible' | 'conflict' }>;
+  }>();
+  assert.deepEqual(
+    new Map(preview.map(({ task_id, status }) => [task_id, status])),
+    new Map(expectedOutcomes.map(({ task_id, status }) => [task_id, status === 'restored' ? 'eligible' : 'conflict'])),
+  );
+  assert.equal(preview.length, TASK_COUNT);
+
+  const queueUrl = `/imports/${batchId}/restore-jobs`;
+  const taskIds = targetTasks.map(({ id }) => id);
+  const queueStarted = performance.now();
+  const queued = await app.inject({
+    method: 'POST', url: queueUrl, headers: headers('acme'), payload: { task_ids: taskIds },
+  });
+  const queueMs = Math.round(performance.now() - queueStarted);
+  assert.equal(queued.statusCode, 201, queued.body);
+  const { job_id: jobId } = queued.json<{ job_id: string }>();
+  const jobUrl = `${queueUrl}/${jobId}`;
+
+  await t.test('another company gets 404 using bearer authentication', async () => {
+    for (const url of [previewUrl, jobUrl]) {
+      const response = await app.inject({ method: 'GET', url, headers: headers('globex') });
+      assert.equal(response.statusCode, 404, response.body);
     }
+    const response = await app.inject({
+      method: 'POST', url: queueUrl, headers: headers('globex'), payload: { task_ids: [taskIds[0]] },
+    });
+    assert.equal(response.statusCode, 404, response.body);
   });
 
-  // --- Report ---
-  console.log('\n=== Benchmark Results ===');
-  console.log(`PostgreSQL: ${pgVersion}`);
-  console.log(`Companies: ${COMPANY_COUNT}, Target tasks: ${TASK_COUNT}, Edited: ${CONFLICT_COUNT}`);
-  console.log(`Bystander tasks: ${(COMPANY_COUNT - 1) * 200} (200 each × ${COMPANY_COUNT - 1})`);
-  console.log(`Import:  ${timings['import_ms']} ms`);
-  console.log(`Preview: ${timings['preview_ms']} ms`);
-  console.log(`Queue:   ${timings['queue_ms']} ms`);
-  console.log(`Worker:  ${timings['worker_ms']} ms (${TASK_COUNT - 100} items after resume)`);
-  console.log(`Restored: ${timings['restored_count']}, Conflicts: ${timings['conflict_count']}`);
-  console.log('========================\n');
+  await t.test('killing a real worker rolls back only its uncommitted restore', async () => {
+    const interruptedTask = targetTasks[RESTORES_BEFORE_CRASH];
+    const lockKey = randomBytes(8).readBigInt64BE().toString();
+    const applicationName = `${schema}_interrupted`;
+    const blocker = await db.connect();
+    let worker: ReturnType<typeof startWorker> | undefined;
+    try {
+      await blocker.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+      // The gate checks the task and item writes in the worker's own transaction before blocking its audit insert.
+      await db.query(`
+        CREATE FUNCTION pause_restore_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM tasks WHERE id = NEW.task_id AND version = 3)
+             OR NOT EXISTS (
+               SELECT 1 FROM restore_job_items WHERE job_id = TG_ARGV[1]::uuid
+                 AND task_id = NEW.task_id AND status = 'restored' AND restored_version = 3
+             ) THEN
+            RAISE EXCEPTION 'Crash gate reached before the task and progress writes';
+          END IF;
+          PERFORM pg_advisory_xact_lock(TG_ARGV[0]::bigint);
+          RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER pause_restore_outcome BEFORE INSERT ON restore_outcomes
+        FOR EACH ROW WHEN (NEW.task_id = '${interruptedTask.id}'::uuid)
+        EXECUTE FUNCTION pause_restore_outcome('${lockKey}', '${jobId}');
+      `);
+      worker = startWorker(jobId, applicationName);
+      void worker.exited.catch(() => {});
+      const pid = await waitForWorkerLock(applicationName, worker);
+      const committedOutcomes = expectedOutcomes.slice(0, RESTORES_BEFORE_CRASH);
+      assert.deepEqual(await batchOutcomes(batchId), committedOutcomes);
 
-  await benchApp.close();
+      assert.ok(worker.child.kill('SIGKILL'));
+      assert.equal((await worker.exited).signal, 'SIGKILL');
+      // The backend is still waiting on our gate. Terminate that session to release its transaction immediately.
+      const { rows: [terminated] } = await admin.query<{ stopped: boolean }>(
+        'SELECT pg_terminate_backend(pid) AS stopped FROM pg_stat_activity WHERE pid = $1 AND application_name = $2',
+        [pid, applicationName],
+      );
+      if (terminated) assert.equal(terminated.stopped, true);
+      const deadline = performance.now() + 5_000;
+      for (;;) {
+        const { rowCount } = await admin.query(
+          'SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND application_name = $2',
+          [pid, applicationName],
+        );
+        if (!rowCount) break;
+        assert.ok(performance.now() < deadline, 'worker backend must exit before unlocking the crash gate');
+        await delay(20);
+      }
+    } finally {
+      try {
+        if (worker && worker.child.exitCode === null && worker.child.signalCode === null) {
+          worker.child.kill('SIGKILL');
+          await worker.exited;
+        }
+      } finally {
+        try {
+          await blocker.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]);
+        } finally {
+          blocker.release();
+        }
+      }
+    }
+
+    assert.deepEqual(await batchOutcomes(batchId), expectedOutcomes.slice(0, RESTORES_BEFORE_CRASH));
+    const midStatus = await app.inject({ method: 'GET', url: jobUrl, headers: headers('acme') });
+    assert.equal(midStatus.statusCode, 200, midStatus.body);
+    const mid = midStatus.json<{ status: string; items: Array<{ task_id: string; status: string; restored_version: number | null }> }>();
+    assert.equal(mid.status, 'running');
+    assert.deepEqual(mid.items, expectedOutcomes.map((item, index) => index < RESTORES_BEFORE_CRASH
+      ? item
+      : { task_id: item.task_id, status: 'pending', restored_version: null }));
+
+    const afterCrash = await companyTasks(targetCompanyId);
+    assert.deepEqual(afterCrash, targetTasks.map((task, index) => {
+      if (index < RESTORES_BEFORE_CRASH) return { ...task, version: 3 };
+      const edited = editedTitles.get(task.id);
+      return { ...task, title: edited ?? `Imported ${task.title}`, completed: true, version: edited === undefined ? 2 : 3 };
+    }));
+  });
+
+  const workerStarted = performance.now();
+  const resumed = startWorker(jobId, `${schema}_resumed`);
+  const result = await resumed.exited;
+  const workerMs = Math.round(performance.now() - workerStarted);
+  const remaining = TASK_COUNT - RESTORES_BEFORE_CRASH;
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), `Processed ${remaining} item(s).`);
+
+  const finalStatus = await app.inject({ method: 'GET', url: jobUrl, headers: headers('acme') });
+  assert.equal(finalStatus.statusCode, 200, finalStatus.body);
+  const final = finalStatus.json<{ status: string; items: Outcome[] }>();
+  assert.equal(final.status, 'completed');
+  assert.deepEqual(final.items, expectedOutcomes);
+  assert.deepEqual(await batchOutcomes(batchId), expectedOutcomes);
+  assert.deepEqual(await companyTasks(targetCompanyId), targetTasks.map((task) => ({
+    ...task,
+    title: editedTitles.get(task.id) ?? task.title,
+    completed: editedTitles.has(task.id) ? true : task.completed,
+    version: 3,
+  })));
+
+  await t.test('all 49 bystander companies keep every task value and version', async () => {
+    assert.deepEqual(await bystanderTasks(), bystandersBefore);
+  });
+
+  console.log(`Benchmark results on ${database.version}`);
+  console.log(`Companies: ${COMPANY_COUNT}, imported tasks: ${TASK_COUNT}, bystander tasks: ${bystandersBefore.length}`);
+  console.log(`Import: ${importMs} ms, preview: ${previewMs} ms, queue: ${queueMs} ms, resumed worker: ${workerMs} ms (${remaining} items)`);
+  console.log(`Restored: ${TASK_COUNT - CONFLICT_COUNT}, conflicts: ${CONFLICT_COUNT}`);
 });
