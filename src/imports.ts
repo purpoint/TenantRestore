@@ -131,9 +131,61 @@ async function applyImport(client: PoolClient, companyId: string, rows: CsvRow[]
   return { batch_id: batch.id, snapshots };
 }
 
+interface PreviewEntry {
+  task_id: string;
+  previous_title: string;
+  previous_completed: boolean;
+  previous_version: number;
+  imported_version: number;
+  current_version: number;
+  status: 'eligible' | 'conflict';
+}
+
 export function registerImportRoutes(app: FastifyInstance, db: Pool) {
   app.addContentTypeParser('text/csv', { parseAs: 'string' }, (_req, body, done) => {
     done(null, body);
+  });
+
+  app.get<{ Params: { batchId: string } }>('/imports/:batchId/restore-preview', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: { batchId: { type: 'string', format: 'uuid' } },
+        required: ['batchId'],
+      },
+    },
+  }, async (request, reply) => {
+    const { rows: [batch] } = await db.query<{ id: string }>(
+      'SELECT id FROM import_batches WHERE id = $1 AND company_id = $2',
+      [request.params.batchId, request.companyId],
+    );
+
+    if (!batch) {
+      return reply.code(404).send({ error: 'Import batch not found' });
+    }
+
+    const { rows } = await db.query<PreviewEntry>(
+      `SELECT
+         s.task_id,
+         s.previous_title,
+         s.previous_completed,
+         s.previous_version,
+         s.imported_version,
+         t.version AS current_version,
+         CASE WHEN t.version = s.imported_version THEN 'eligible' ELSE 'conflict' END AS status
+       FROM (
+         SELECT DISTINCT ON (task_id)
+           task_id, previous_title, previous_completed, previous_version,
+           (SELECT MAX(s2.imported_version) FROM task_snapshots s2 WHERE s2.batch_id = $1 AND s2.task_id = task_snapshots.task_id) AS imported_version
+         FROM task_snapshots
+         WHERE batch_id = $1
+         ORDER BY task_id, previous_version
+       ) s
+       JOIN tasks t ON t.id = s.task_id AND t.company_id = $2`,
+      [request.params.batchId, request.companyId],
+    );
+
+    return { batch_id: batch.id, tasks: rows };
   });
 
   app.post('/imports', async (request, reply) => {

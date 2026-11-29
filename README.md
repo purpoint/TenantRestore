@@ -40,6 +40,7 @@ Send the token in the `Authorization: Bearer <token>` header. The server looks u
 | `GET /tasks` | List the authenticated company's tasks. |
 | `PATCH /tasks/:id` | Change `title`, `completed`, or both. Returns the updated task with its incremented version, or 404 if the company has no task with that ID. |
 | `POST /imports` | Import task updates from a CSV body. Returns the batch ID and a snapshot of each task's previous values and resulting version. |
+| `GET /imports/:batchId/restore-preview` | Preview which imported tasks are eligible for restore and which have conflicts. Read-only. |
 
 The import endpoint accepts a `text/csv` body with a header row. The required column is `task_id`; include `title`, `completed`, or both to set new values. All updates and their snapshots are saved in one transaction.
 
@@ -66,6 +67,15 @@ curl --fail-with-body http://127.0.0.1:3000/imports \
   -H 'Content-Type: text/csv' \
   --data-binary @updates.csv
 ```
+
+Preview which tasks from that import can be restored:
+
+```sh
+curl --fail-with-body http://127.0.0.1:3000/imports/BATCH_ID/restore-preview \
+  -H 'Authorization: Bearer local-acme-task-token'
+```
+
+Each task in the response has a `status` of `eligible` (current version matches the imported version, safe to restore) or `conflict` (the task was edited after the import). The response includes the saved pre-import values and both versions. The preview makes no changes.
 
 ## Integration tests
 

@@ -286,6 +286,135 @@ test('CSV import rejects duplicate task IDs regardless of letter case', async ()
   assert.deepEqual((await listTasks('acme')).find(({ id }) => id === task.id), task);
 });
 
+// --- Milestone 3: restore preview tests ---
+
+interface PreviewResult {
+  batch_id: string;
+  tasks: Array<{
+    task_id: string;
+    previous_title: string;
+    previous_completed: boolean;
+    previous_version: number;
+    imported_version: number;
+    current_version: number;
+    status: 'eligible' | 'conflict';
+  }>;
+}
+
+test('restore preview shows eligible task when version unchanged after import', async () => {
+  const task = await createTask('acme', 'Preview eligible');
+  const csv = `task_id,title\n${task.id},Imported preview`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const response = await app.inject({
+    method: 'GET',
+    url: `/imports/${batchId}/restore-preview`,
+    headers: headers('acme'),
+  });
+  assert.equal(response.statusCode, 200, response.body);
+
+  const preview = response.json<PreviewResult>();
+  assert.equal(preview.batch_id, batchId);
+  assert.equal(preview.tasks.length, 1);
+  const entry = preview.tasks[0];
+  assert.equal(entry.task_id, task.id);
+  assert.equal(entry.previous_title, 'Preview eligible');
+  assert.equal(entry.previous_completed, false);
+  assert.equal(entry.previous_version, 1);
+  assert.equal(entry.imported_version, 2);
+  assert.equal(entry.current_version, 2);
+  assert.equal(entry.status, 'eligible');
+});
+
+test('restore preview flags conflict when task was edited after import', async () => {
+  const task = await createTask('acme', 'Preview conflict');
+  const csv = `task_id,title\n${task.id},Imported conflict`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  await app.inject({
+    method: 'PATCH',
+    url: `/tasks/${task.id}`,
+    headers: headers('acme'),
+    payload: { title: 'Post-import edit' },
+  });
+
+  const response = await app.inject({
+    method: 'GET',
+    url: `/imports/${batchId}/restore-preview`,
+    headers: headers('acme'),
+  });
+  const preview = response.json<PreviewResult>();
+  const entry = preview.tasks[0];
+  assert.equal(entry.imported_version, 2);
+  assert.equal(entry.current_version, 3);
+  assert.equal(entry.status, 'conflict');
+});
+
+test('restore preview returns 404 for another company\'s batch', async () => {
+  const task = await createTask('globex', 'Globex preview');
+  const csv = `task_id,title\n${task.id},Imported globex`;
+  const importRes = await importCsv('globex', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const response = await app.inject({
+    method: 'GET',
+    url: `/imports/${batchId}/restore-preview`,
+    headers: headers('acme'),
+  });
+  assert.equal(response.statusCode, 404, response.body);
+});
+
+test('restore preview deduplicates snapshots using earliest pre-import values', async () => {
+  const task = await createTask('acme', 'First value');
+
+  const csv1 = `task_id,title\n${task.id},Second value`;
+  const importRes1 = await importCsv('acme', csv1);
+  const batchId = importRes1.json<ImportResult>().batch_id;
+
+  const csv2 = `task_id,title\n${task.id},Third value`;
+  const importRes2 = await importCsv('acme', csv2);
+
+  // Insert a second snapshot into the FIRST batch to simulate an older batch
+  // that touched the same task twice (e.g. a re-import into the same batch).
+  const snap2 = importRes2.json<ImportResult>().snapshots[0];
+  await db.query(
+    `INSERT INTO task_snapshots (batch_id, task_id, previous_title, previous_completed, previous_version, imported_version)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [batchId, task.id, snap2.previous_title, snap2.previous_completed, snap2.previous_version, snap2.imported_version],
+  );
+
+  const response = await app.inject({
+    method: 'GET',
+    url: `/imports/${batchId}/restore-preview`,
+    headers: headers('acme'),
+  });
+  const preview = response.json<PreviewResult>();
+  assert.equal(preview.tasks.length, 1);
+  assert.equal(preview.tasks[0].previous_title, 'First value');
+  assert.equal(preview.tasks[0].previous_version, 1);
+  assert.equal(preview.tasks[0].imported_version, snap2.imported_version);
+});
+
+test('restore preview does not modify task values or versions', async () => {
+  const task = await createTask('acme', 'Immutable preview');
+  const csv = `task_id,title\n${task.id},Imported immutable`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const before = (await listTasks('acme')).find(({ id }) => id === task.id)!;
+
+  await app.inject({
+    method: 'GET',
+    url: `/imports/${batchId}/restore-preview`,
+    headers: headers('acme'),
+  });
+
+  const after = (await listTasks('acme')).find(({ id }) => id === task.id)!;
+  assert.deepEqual(after, before);
+});
+
 test('CSV import rejects invalid titles without applying earlier rows', async () => {
   const first = await createTask('acme', 'Before valid row');
   const second = await createTask('acme', 'Before invalid row');
