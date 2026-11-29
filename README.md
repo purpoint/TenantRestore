@@ -10,3 +10,50 @@ Undo a bad CSV import for one company in a shared task tracker. Preview the affe
 4. Apply approved restorations atomically with a version check and record each outcome.
 5. Save batch progress so a crashed worker can resume without applying an undo twice.
 6. Benchmark an import affecting 10,000 tasks across a shared app with 50 companies. Verify isolation, conflict handling, and restart behavior.
+
+## Local setup
+
+Use Node.js 22 or later and a running PostgreSQL 13 or later instance. The commands below assume PostgreSQL is listening on localhost and your local user can create databases. Adjust the connection URLs if your instance uses a different host, port, or credentials.
+
+```sh
+npm ci
+createdb -h localhost tenantrestore
+export DATABASE_URL=postgresql://localhost:5432/tenantrestore
+npm run build
+npm run db:migrate
+npm run db:seed
+LOCAL_AUTH=1 npm start
+```
+
+The server listens on `127.0.0.1:3000` by default. Set `PORT` to use another port. Local authentication is for development and uses these seeded companies.
+
+| Company | Bearer token |
+| --- | --- |
+| Acme | `local-acme-task-token` |
+| Globex | `local-globex-task-token` |
+
+Send the token in the `Authorization: Bearer <token>` header. The server looks up the associated company before accessing tasks.
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /tasks` | Create a task with a nonblank `title` of up to 200 characters and an optional `completed` boolean. Returns 201 and starts the task at version 1. |
+| `GET /tasks` | List the authenticated company's tasks. |
+| `PATCH /tasks/:id` | Change `title`, `completed`, or both. Returns the updated task with its incremented version, or 404 if the company has no task with that ID. |
+
+```sh
+curl --fail-with-body http://127.0.0.1:3000/tasks \
+  -H 'Authorization: Bearer local-acme-task-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Review the backlog"}'
+```
+
+## Integration tests
+
+```sh
+createdb -h localhost tenantrestore_test
+export TEST_DATABASE_URL=postgresql://localhost:5432/tenantrestore_test
+npm test
+npm run typecheck
+```
+
+The integration suite connects to real PostgreSQL. The test role needs permission to create and drop schemas in the test database. Each run creates a fresh schema, applies the migrations and seeds, and drops the schema when finished.
