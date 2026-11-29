@@ -124,6 +124,10 @@ curl --fail-with-body http://127.0.0.1:3000/imports/BATCH_ID/restore-jobs/JOB_ID
 
 The response includes the job `status` (`pending`, `running`, or `completed`) and each item's outcome.
 
+## Deployment
+
+Use company mode for sign-in with an OpenID Connect provider. Use demo mode with a separate database for a sign-in-free recruiter preview. The [deployment guide](DEPLOYMENT.md) walks through Render, Auth0, and company membership setup.
+
 ## Integration tests
 
 ```sh

@@ -32,6 +32,7 @@ a { color: inherit; }
 .app-nav button { border: 0; padding: 8px 10px; border-radius: 7px; background: transparent; color: var(--muted); font-size: .875rem; font-weight: 650; white-space: nowrap; }
 .app-nav button:hover, .app-nav button[aria-pressed="true"] { background: var(--accent-light); color: var(--accent-dark); }
 .company-control { margin-left: auto; }
+.account { display: flex; align-items: center; gap: 10px; font-size: .875rem; font-weight: 650; }
 .company-control select { appearance: none; min-width: 118px; padding: 8px 28px 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: linear-gradient(45deg, transparent 50%, #605974 50%) calc(100% - 14px) 50% / 5px 5px no-repeat, linear-gradient(135deg, #605974 50%, transparent 50%) calc(100% - 9px) 50% / 5px 5px no-repeat, #fbfaff; color: #393451; font-size: .875rem; font-weight: 650; }
 
 main { max-width: 1120px; margin: 0 auto; padding: 48px 26px 70px; }
@@ -40,6 +41,10 @@ main { max-width: 1120px; margin: 0 auto; padding: 48px 26px 70px; }
 .page-intro p { margin-top: 11px; color: var(--muted); line-height: 1.5; }
 .page-intro .primary { min-height: 43px; padding-inline: 14px; }
 .page-intro .primary span { margin-right: 7px; font-size: .72rem; }
+.sign-in { margin-inline: auto; max-width: 520px; }
+.sign-in h1 { font-size: 1.9rem; letter-spacing: -.045em; }
+.sign-in p { margin: 10px 0 20px; color: var(--muted); line-height: 1.5; }
+.sign-in a { text-decoration: none; }
 
 .workspace { min-width: 0; background: var(--white); border: 1px solid var(--border); border-radius: 15px; box-shadow: 0 7px 24px #37235a08; }
 .steps { display: flex; gap: 12px; padding: 14px clamp(16px, 3vw, 34px); border-bottom: 1px solid var(--border); }

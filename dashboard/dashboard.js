@@ -1,8 +1,6 @@
-const tokens = {
-  acme: 'local-acme-task-token',
-  globex: 'local-globex-task-token',
-};
-const names = { acme: 'Acme', globex: 'Globex' };
+let demoCompanies;
+let companySession;
+let signedIn = false;
 const $ = (id) => document.getElementById(id);
 const filterButtons = [...document.querySelectorAll('[data-filter]')];
 const requestButtons = [...document.querySelectorAll('form button, #demo, #refresh-tasks')];
@@ -41,20 +39,30 @@ function labelStatus(status) {
 }
 
 async function api(path, { method = 'GET', body, csv = false, identity = company } = {}) {
-  const headers = { Authorization: 'Bearer ' + tokens[identity] };
+  const headers = demoCompanies ? { Authorization: 'Bearer ' + demoCompanies[identity].token } : {};
   if (body !== undefined) headers['Content-Type'] = csv ? 'text/csv' : 'application/json';
   const response = await fetch(path, {
     method,
     headers,
     body: body === undefined ? undefined : csv ? body : JSON.stringify(body),
   });
+  if (response.status === 204) return null;
   const data = await response.json();
   if (!response.ok) {
+    if (response.status === 401 && companySession) window.location.assign('/?signin=expired');
     const error = new Error(data.message || data.error || 'Request failed.');
     error.status = response.status;
     throw error;
   }
   return data;
+}
+
+function companyName(identity = company) {
+  return companySession?.company_name ?? demoCompanies[identity].companyName;
+}
+
+function canWrite() {
+  return Boolean(demoCompanies || companySession?.role === 'admin');
 }
 
 function showNotice(message, error = false) {
@@ -77,8 +85,8 @@ function renderSelection() {
   $('selection-count').textContent = selected.size + (selected.size === 1 ? ' task selected' : ' tasks selected');
   $('select-all').checked = eligible > 0 && selected.size === eligible;
   $('select-all').indeterminate = selected.size > 0 && selected.size < eligible;
-  $('select-all').disabled = busy || eligible === 0;
-  $('restore').disabled = busy || selected.size === 0;
+  $('select-all').disabled = busy || !canWrite() || eligible === 0;
+  $('restore').disabled = busy || !canWrite() || selected.size === 0;
 }
 
 function emptyRow(message, columns) {
@@ -91,7 +99,8 @@ function emptyRow(message, columns) {
 
 function renderPreview() {
   $('preview-caption').textContent = activeBatch
-    ? preview.length + (preview.length === 1 ? ' task in this batch. ' : ' tasks in this batch. ') + 'Select the eligible tasks you want to restore.'
+    ? preview.length + (preview.length === 1 ? ' task in this batch.' : ' tasks in this batch.') +
+      (canWrite() ? ' Select the eligible tasks you want to restore.' : ' Your company account can review this batch.')
     : 'Import a CSV or open a batch to start.';
   $('eligible').textContent = eligibleTasks().length;
   $('conflicts').textContent = preview.filter((task) => statusOf(task) === 'conflict').length;
@@ -104,7 +113,7 @@ function renderPreview() {
     const row = element('tr');
     const selection = element('td');
     const status = statusOf(task);
-    if (status === 'eligible') {
+    if (status === 'eligible' && canWrite()) {
       const checkbox = element('input');
       checkbox.type = 'checkbox';
       checkbox.checked = selected.has(task.task_id);
@@ -158,7 +167,7 @@ function renderResult() {
 }
 
 function renderTasks() {
-  $('tasks-caption').textContent = names[company] + ' · ' + tasks.length + (tasks.length === 1 ? ' task' : ' tasks');
+  $('tasks-caption').textContent = companyName() + ' · ' + tasks.length + (tasks.length === 1 ? ' task' : ' tasks');
   const list = document.createDocumentFragment();
   for (const task of tasks) {
     const row = element('tr');
@@ -174,8 +183,8 @@ function renderTasks() {
 }
 
 function renderNavigation() {
-  $('workspace-view').hidden = view !== 'workspace';
-  $('tasks-view').hidden = view !== 'tasks';
+  $('workspace-view').hidden = !signedIn || view !== 'workspace';
+  $('tasks-view').hidden = !signedIn || view !== 'tasks';
   viewButtons.forEach((button) => {
     button.setAttribute('aria-pressed', String(button.dataset.view === view));
     button.disabled = busy;
@@ -196,6 +205,8 @@ function render() {
   $('csv-file').disabled = busy;
   $('check-isolation').disabled = busy || !activeBatch;
   $('refresh-preview').disabled = busy || !activeBatch;
+  $('sign-out').disabled = busy;
+  if (!signedIn) return;
   if (view === 'tasks') renderTasks();
   if (view === 'workspace' && stage === 'review') renderPreview();
   if (view === 'workspace' && stage === 'result') renderResult();
@@ -222,12 +233,16 @@ async function run(action) {
 }
 
 function storageKey() {
-  return 'tenantrestore.batch.' + company;
+  return 'tenantrestore.batch.' + (companySession?.company_id ?? company);
+}
+
+function batchStorage() {
+  return companySession ? sessionStorage : localStorage;
 }
 
 function saveBatch() {
   if (activeBatch) {
-    localStorage.setItem(storageKey(), JSON.stringify({ id: activeBatch, restored: [...restored], hasResult }));
+    batchStorage().setItem(storageKey(), JSON.stringify({ id: activeBatch, restored: [...restored], hasResult }));
   }
 }
 
@@ -264,13 +279,13 @@ async function openCompany() {
   $('csv').value = '';
   $('csv-file').value = '';
   await fetchTasks();
-  const saved = JSON.parse(localStorage.getItem(storageKey()) || 'null');
+  const saved = JSON.parse(batchStorage().getItem(storageKey()) || 'null');
   if (saved) {
     try {
       await openBatch(saved.id, saved);
     } catch (error) {
       if (error.status !== 404) throw error;
-      localStorage.removeItem(storageKey());
+      batchStorage().removeItem(storageKey());
     }
   }
 }
@@ -292,7 +307,7 @@ document.querySelectorAll('[data-stage], [data-stage-link]').forEach((button) =>
 $('company').addEventListener('change', () => run(async () => {
   company = $('company').value;
   await openCompany();
-  showNotice('You are viewing ' + names[company] + ' tasks.');
+  showNotice('You are viewing ' + companyName() + ' tasks.');
 }));
 
 $('demo').addEventListener('click', () => run(async () => {
@@ -355,7 +370,7 @@ $('check-isolation').addEventListener('click', () => run(async () => {
     await api('/imports/' + activeBatch + '/restore-preview', { identity: other });
   } catch (error) {
     if (error.status !== 404) throw error;
-    showNotice(names[other] + ' received HTTP 404 for this ' + names[company] + ' batch. The batch remains private to its company.');
+    showNotice(companyName(other) + ' received HTTP 404 for this ' + companyName() + ' batch. The batch remains private to its company.');
     return;
   }
   showNotice('Isolation check failed. The other company could open this batch.', true);
@@ -369,7 +384,7 @@ $('refresh-preview').addEventListener('click', () => run(async () => {
 
 $('refresh-tasks').addEventListener('click', () => run(async () => {
   await fetchTasks();
-  showNotice(names[company] + ' tasks refreshed.');
+  showNotice(companyName() + ' tasks refreshed.');
 }));
 
 $('task-form').addEventListener('submit', (event) => {
@@ -416,4 +431,51 @@ $('restore').addEventListener('click', () => run(async () => {
     : 'Restored ' + count + (count === 1 ? ' task to its original values.' : ' tasks to their original values.'));
 }));
 
-void run(openCompany);
+$('sign-out').addEventListener('click', () => run(async () => {
+  await api('/auth/logout', { method: 'POST' });
+  batchStorage().removeItem(storageKey());
+  window.location.assign('/');
+}));
+
+async function start() {
+  try {
+    const session = await api('/session');
+    $('loading').hidden = true;
+    if (session.mode === 'demo') demoCompanies = session.companies;
+    else companySession = session.user;
+
+    if (!demoCompanies && !companySession) {
+      const error = new URLSearchParams(window.location.search).get('signin');
+      if (error === 'denied') $('signin-message').textContent = 'Your account has no company access yet. Ask your administrator to add you.';
+      if (error === 'failed') $('signin-message').textContent = 'Sign-in could not be verified. Please try again.';
+      if (error === 'expired') $('signin-message').textContent = 'Your session has expired. Sign in again to continue.';
+      $('sign-in-view').hidden = false;
+      return;
+    }
+
+    signedIn = true;
+    $('app-nav').hidden = false;
+    $('demo-company').hidden = !demoCompanies;
+    $('demo').hidden = !demoCompanies;
+    $('check-isolation').hidden = !demoCompanies;
+    $('account').hidden = !companySession;
+    if (companySession) $('account-company').textContent = companyName();
+    if (!canWrite()) {
+      $('import-title').textContent = 'Open an import batch';
+      $('import-step-label').textContent = 'Batch';
+      $('import-help').textContent = 'Enter a batch ID from your company to review the changes.';
+      document.querySelector('.existing-batch').open = true;
+      $('import-form').hidden = true;
+      $('task-form').hidden = true;
+      $('restore').hidden = true;
+      $('select-all').hidden = true;
+      $('selection-count').hidden = true;
+    }
+    await run(openCompany);
+  } catch {
+    $('loading').hidden = false;
+    $('loading').textContent = 'Could not open TenantRestore. Refresh this page to try again.';
+  }
+}
+
+void start();

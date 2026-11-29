@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { openDatabase } from './db';
+import { claimDatabaseMode } from './deployment';
 
 export const localIdentities = {
   acme: { companyName: 'Acme', token: 'local-acme-task-token' },
@@ -19,6 +20,7 @@ if (require.main === module) {
   async function main() {
     const db = openDatabase();
     try {
+      await claimDatabaseMode(db, 'demo');
       await seedLocalCompanies(db);
     } finally {
       await db.end();

@@ -13,19 +13,29 @@
   <header class="appbar">
     <div class="appbar-inner">
       <a class="brand" href="/" aria-label="TenantRestore home"><span class="brand-mark" aria-hidden="true">↶</span>TenantRestore</a>
-      <nav class="app-nav" aria-label="Main navigation">
+      <nav id="app-nav" class="app-nav" aria-label="Main navigation" hidden>
         <button type="button" data-view="workspace" aria-pressed="true">Restore workspace</button>
         <button type="button" data-view="tasks" aria-pressed="false">Company tasks</button>
       </nav>
-      <label class="company-control" for="company">
+      <label class="company-control" id="demo-company" for="company" hidden>
         <span class="visually-hidden">Demo company</span>
         <select id="company"><option value="acme">Acme demo</option><option value="globex">Globex demo</option></select>
       </label>
+      <div id="account" class="company-control account" hidden>
+        <span id="account-company"></span>
+        <button id="sign-out" class="button secondary" type="button">Sign out</button>
+      </div>
     </div>
   </header>
 
   <main id="main">
-    <section id="workspace-view" aria-labelledby="page-title">
+    <section id="sign-in-view" class="workspace stage sign-in" aria-labelledby="signin-title" hidden>
+      <h1 id="signin-title">Sign in to TenantRestore</h1>
+      <p id="signin-message">Use your company account to access tasks and import history.</p>
+      <a class="button primary" href="/auth/login">Sign in</a>
+    </section>
+    <p id="loading" role="status">Opening TenantRestore…</p>
+    <section id="workspace-view" aria-labelledby="page-title" hidden>
       <header class="page-intro">
         <div>
           <h1 id="page-title">Undo a CSV import</h1>
@@ -36,7 +46,7 @@
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
       <div id="workflow" class="workspace">
         <nav class="steps" aria-label="Restore steps">
-          <button type="button" data-stage="import" aria-current="step"><span>1</span> Import</button>
+          <button type="button" data-stage="import" aria-current="step"><span>1</span> <strong id="import-step-label">Import</strong></button>
           <button type="button" data-stage="review" disabled><span>2</span> Review</button>
           <button type="button" data-stage="result" disabled><span>3</span> Result</button>
         </nav>
@@ -44,7 +54,7 @@
         <section class="stage" id="import-stage" aria-labelledby="import-title">
           <div class="import-layout">
             <div>
-              <div class="stage-heading"><h2 id="import-title">Add your CSV</h2><p>Use task IDs from this company to update titles or completion status.</p></div>
+              <div class="stage-heading"><h2 id="import-title">Add your CSV</h2><p id="import-help">Use task IDs from this company to update titles or completion status.</p></div>
               <form id="import-form">
                 <label for="csv">CSV contents</label>
                 <textarea id="csv" rows="5" placeholder="task_id,title,completed" spellcheck="false" required></textarea>

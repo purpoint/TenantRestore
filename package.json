@@ -11,13 +11,15 @@
     "db:migrate": "node dist/src/migrate.js",
     "db:seed": "node dist/src/seed.js",
     "start": "node dist/src/server.js",
-    "test": "npm run build && node --test dist/test/tasks.integration.test.js",
+    "test": "npm run build && node --test dist/test/*.integration.test.js",
     "test:bench": "npm run build && node --test dist/test/benchmark.test.js",
-    "restore:worker": "node dist/src/worker.js"
+    "restore:worker": "node dist/src/worker.js",
+    "auth:member": "node dist/src/member.js"
   },
   "dependencies": {
     "csv-parse": "^7.0.3",
     "fastify": "^5.11.3",
+    "openid-client": "^6.9.1",
     "pg": "^8.22.0"
   },
   "devDependencies": {
