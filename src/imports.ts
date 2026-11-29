@@ -1,3 +1,4 @@
+import { parse } from 'csv-parse/sync';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 
@@ -21,12 +22,16 @@ interface CsvRow {
 }
 
 function parseCsv(body: string): CsvRow[] {
-  const lines = body.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (lines.length < 2) {
+  const [header, ...records] = parse(body, {
+    bom: true,
+    skip_empty_lines: true,
+    trim: true,
+    relax_column_count_less: true,
+  });
+  if (!header || records.length === 0) {
     throw new Error('CSV must have a header row and at least one data row.');
   }
 
-  const header = lines[0].split(',').map((h) => h.trim());
   const idIndex = header.indexOf('task_id');
   if (idIndex === -1) throw new Error('CSV header must include task_id.');
   const titleIndex = header.indexOf('title');
@@ -36,29 +41,40 @@ function parseCsv(body: string): CsvRow[] {
   }
 
   const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const taskIds = new Set<string>();
   const rows: CsvRow[] = [];
 
-  for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(',').map((c) => c.trim());
+  for (const [index, cols] of records.entries()) {
+    const rowNumber = index + 1;
     const taskId = cols[idIndex];
     if (!taskId || !uuidPattern.test(taskId)) {
-      throw new Error(`Row ${i}: invalid task_id.`);
+      throw new Error(`Row ${rowNumber}: invalid task_id.`);
     }
+    const normalizedId = taskId.toLowerCase();
+    if (taskIds.has(normalizedId)) {
+      throw new Error(`Row ${rowNumber}: duplicate task_id.`);
+    }
+    taskIds.add(normalizedId);
 
     const row: CsvRow = { task_id: taskId };
-    if (titleIndex !== -1 && cols[titleIndex] !== undefined && cols[titleIndex] !== '') {
-      row.title = cols[titleIndex];
+    const title = cols[titleIndex];
+    if (title !== undefined && title !== '') {
+      if (!/\S/.test(title) || title.includes('\0') || [...title].length > 200) {
+        throw new Error(`Row ${rowNumber}: title must be nonblank, at most 200 characters, and contain no NUL characters.`);
+      }
+      row.title = title;
     }
-    if (completedIndex !== -1 && cols[completedIndex] !== undefined && cols[completedIndex] !== '') {
-      const val = cols[completedIndex].toLowerCase();
+    const completed = cols[completedIndex];
+    if (completed !== undefined && completed !== '') {
+      const val = completed.toLowerCase();
       if (val !== 'true' && val !== 'false') {
-        throw new Error(`Row ${i}: completed must be true or false.`);
+        throw new Error(`Row ${rowNumber}: completed must be true or false.`);
       }
       row.completed = val === 'true';
     }
 
     if (row.title === undefined && row.completed === undefined) {
-      throw new Error(`Row ${i}: no fields to update.`);
+      throw new Error(`Row ${rowNumber}: no fields to update.`);
     }
     rows.push(row);
   }

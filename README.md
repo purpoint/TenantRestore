@@ -43,9 +43,11 @@ Send the token in the `Authorization: Bearer <token>` header. The server looks u
 
 The import endpoint accepts a `text/csv` body with a header row. The required column is `task_id`; include `title`, `completed`, or both to set new values. All updates and their snapshots are saved in one transaction.
 
+Leave a field empty to keep its current value. Enclose titles containing commas, quotes, or line breaks in double quotes, and escape an internal quote by doubling it. Each task ID may appear only once per import, regardless of letter case. Duplicate IDs and invalid titles return 400 without applying any changes.
+
 ```csv
 task_id,title,completed
-a1b2c3d4-...,Revised title,true
+a1b2c3d4-...,"Review, then ship",true
 e5f6a7b8-...,Another update,false
 ```
 

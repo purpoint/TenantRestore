@@ -261,3 +261,43 @@ test('CSV import snapshots reflect a previously edited task', async () => {
   assert.equal(snap.previous_version, 2);
   assert.equal(snap.imported_version, 3);
 });
+
+test('CSV import preserves commas, escaped quotes, and line breaks in quoted titles', async () => {
+  const task = await createTask('acme', 'Before quoted import');
+  const title = 'Draft, review "plan"\r\nthen ship';
+  const csv = `task_id,title,completed\r\n${task.id},"Draft, review ""plan""\r\nthen ship",true\r\n`;
+
+  const response = await importCsv('acme', csv);
+
+  assert.equal(response.statusCode, 201, response.body);
+  assert.deepEqual((await listTasks('acme')).find(({ id }) => id === task.id), {
+    ...task, title, completed: true, version: 2,
+  });
+});
+
+test('CSV import rejects duplicate task IDs regardless of letter case', async () => {
+  const task = await createTask('acme', 'Before duplicate import');
+  const csv = `task_id,title\n${task.id},First change\n${task.id.toUpperCase()},Second change`;
+
+  const response = await importCsv('acme', csv);
+
+  assert.equal(response.statusCode, 400, response.body);
+  assert.match(response.json<{ error: string }>().error, /Row 2: duplicate task_id/);
+  assert.deepEqual((await listTasks('acme')).find(({ id }) => id === task.id), task);
+});
+
+test('CSV import rejects invalid titles without applying earlier rows', async () => {
+  const first = await createTask('acme', 'Before valid row');
+  const second = await createTask('acme', 'Before invalid row');
+
+  for (const invalidTitle of ['x'.repeat(201), '"   "', 'With\0NUL']) {
+    const csv = `task_id,title\n${first.id},Valid change\n${second.id},${invalidTitle}`;
+    const response = await importCsv('acme', csv);
+
+    assert.equal(response.statusCode, 400, response.body);
+    assert.match(response.json<{ error: string }>().error, /Row 2: title must/);
+    const tasks = await listTasks('acme');
+    assert.deepEqual(tasks.find(({ id }) => id === first.id), first);
+    assert.deepEqual(tasks.find(({ id }) => id === second.id), second);
+  }
+});
