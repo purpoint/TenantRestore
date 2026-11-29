@@ -456,6 +456,96 @@ test('restore reverts a task to pre-import values and increments version', async
   assert.equal(restored.version, 3);
 });
 
+test('restore accepts uppercase UUIDs and deduplicates case variants', async () => {
+  const task = await createTask('acme', 'Before uppercase restore');
+  const imported = await importCsv('acme', `task_id,title\n${task.id},Imported`);
+  assert.equal(imported.statusCode, 201, imported.body);
+  const batchId = imported.json<ImportResult>().batch_id;
+
+  const response = await restoreTasks('acme', batchId, [task.id.toUpperCase(), task.id]);
+
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json<RestoreResult>().outcomes, [
+    { task_id: task.id, status: 'restored', restored_version: 3 },
+  ]);
+  const { rows } = await db.query('SELECT status FROM restore_outcomes WHERE batch_id = $1', [batchId]);
+  assert.deepEqual(rows, [{ status: 'restored' }]);
+});
+
+test('overlapping imports and restores lock tasks in a consistent order', async (t) => {
+  // Hold the first row lock long enough for the other request to reach its first update.
+  await db.query(`
+    CREATE FUNCTION delay_task_update() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM pg_sleep(0.25);
+      RETURN NEW;
+    END;
+    $$;
+    CREATE TRIGGER delay_task_update BEFORE UPDATE ON tasks
+    FOR EACH ROW WHEN (NEW.version >= 3) EXECUTE FUNCTION delay_task_update();
+  `);
+  t.after(async () => {
+    await db.query('DROP TRIGGER delay_task_update ON tasks; DROP FUNCTION delay_task_update()');
+  });
+
+  await t.test('two restores with reversed approval order both complete', async () => {
+    const first = await createTask('acme', 'First overlapping restore');
+    const second = await createTask('acme', 'Second overlapping restore');
+    const ids = [first.id, second.id].sort();
+    const reversedIds = [...ids].reverse();
+    const imported = await importCsv('acme', `task_id,title\n${ids[0]},Imported first\n${ids[1]},Imported second`);
+    assert.equal(imported.statusCode, 201, imported.body);
+    const batchId = imported.json<ImportResult>().batch_id;
+
+    const [forward, reverse] = await Promise.all([
+      restoreTasks('acme', batchId, ids),
+      restoreTasks('acme', batchId, reversedIds),
+    ]);
+
+    assert.equal(forward.statusCode, 200, forward.body);
+    assert.equal(reverse.statusCode, 200, reverse.body);
+    const forwardOutcomes = forward.json<RestoreResult>().outcomes;
+    const reverseOutcomes = reverse.json<RestoreResult>().outcomes;
+    assert.deepEqual(forwardOutcomes.map(({ task_id }) => task_id), ids);
+    assert.deepEqual(reverseOutcomes.map(({ task_id }) => task_id), reversedIds);
+    assert.deepEqual([...forwardOutcomes, ...reverseOutcomes].map(({ status }) => status).sort(),
+      ['conflict', 'conflict', 'restored', 'restored']);
+    const tasks = await listTasks('acme');
+    for (const task of [first, second]) {
+      assert.deepEqual(tasks.find(({ id }) => id === task.id), { ...task, version: 3 });
+    }
+  });
+
+  await t.test('a restore and a reversed import both complete', async () => {
+    const first = await createTask('acme', 'First overlapping import');
+    const second = await createTask('acme', 'Second overlapping import');
+    const ids = [first.id, second.id].sort();
+    const imported = await importCsv('acme', `task_id,title\n${ids[0]},First import\n${ids[1]},First import`);
+    assert.equal(imported.statusCode, 201, imported.body);
+    const batchId = imported.json<ImportResult>().batch_id;
+
+    const [restored, reimported] = await Promise.all([
+      restoreTasks('acme', batchId, ids),
+      importCsv('acme', `task_id,title\n${ids[1]},Second import\n${ids[0]},Second import`),
+    ]);
+
+    assert.equal(restored.statusCode, 200, restored.body);
+    assert.equal(reimported.statusCode, 201, reimported.body);
+    const outcomes = restored.json<RestoreResult>().outcomes;
+    assert.equal(outcomes.length, 2);
+    assert.equal(outcomes[0].status, outcomes[1].status);
+    const snapshots = reimported.json<ImportResult>().snapshots;
+    assert.deepEqual(snapshots.map(({ task_id }) => task_id), [...ids].reverse());
+    const expectedVersion = outcomes[0].status === 'restored' ? 4 : 3;
+    const tasks = await listTasks('acme');
+    for (const task of [first, second]) {
+      assert.deepEqual(tasks.find(({ id }) => id === task.id), {
+        ...task, title: 'Second import', version: expectedVersion,
+      });
+    }
+  });
+});
+
 test('restore records conflict when task was edited after import', async () => {
   const task = await createTask('acme', 'Pre-edit restore');
   const csv = `task_id,title\n${task.id},Imported edit`;

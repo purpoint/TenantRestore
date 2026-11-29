@@ -82,22 +82,33 @@ function parseCsv(body: string): CsvRow[] {
   return rows;
 }
 
+async function lockTasks(client: PoolClient, companyId: string, taskIds: string[]) {
+  // Imports and restores acquire row locks in UUID order before processing request order.
+  const { rows } = await client.query<{
+    id: string; title: string; completed: boolean; version: number;
+  }>(
+    `SELECT id, title, completed, version
+     FROM tasks
+     WHERE company_id = $1 AND id = ANY($2::uuid[])
+     ORDER BY id
+     FOR NO KEY UPDATE`,
+    [companyId, taskIds],
+  );
+  return rows;
+}
+
 async function applyImport(client: PoolClient, companyId: string, rows: CsvRow[]): Promise<ImportResult> {
   const { rows: [batch] } = await client.query<{ id: string }>(
     'INSERT INTO import_batches (company_id) VALUES ($1) RETURNING id',
     [companyId],
   );
 
+  const lockedTasks = await lockTasks(client, companyId, rows.map((row) => row.task_id));
+  const tasksById = new Map(lockedTasks.map((task) => [task.id, task]));
   const snapshots: TaskSnapshot[] = [];
 
   for (const row of rows) {
-    const { rows: [task] } = await client.query<{
-      title: string; completed: boolean; version: number;
-    }>(
-      'SELECT title, completed, version FROM tasks WHERE company_id = $1 AND id = $2 FOR UPDATE',
-      [companyId, row.task_id],
-    );
-
+    const task = tasksById.get(row.task_id.toLowerCase());
     if (!task) {
       throw new Error(`Task ${row.task_id} not found for this company.`);
     }
@@ -217,7 +228,7 @@ export function registerImportRoutes(app: FastifyInstance, db: Pool) {
     },
   }, async (request, reply) => {
     const { batchId } = request.params;
-    const requestedIds = new Set(request.body.task_ids);
+    const requestedIds = [...new Set(request.body.task_ids.map((id) => id.toLowerCase()))];
 
     const client = await db.connect();
     try {
@@ -252,6 +263,7 @@ export function registerImportRoutes(app: FastifyInstance, db: Pool) {
         }
       }
 
+      await lockTasks(client, request.companyId, requestedIds);
       const outcomes: RestoreOutcome[] = [];
 
       for (const id of requestedIds) {
