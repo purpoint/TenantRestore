@@ -39,12 +39,30 @@ Send the token in the `Authorization: Bearer <token>` header. The server looks u
 | `POST /tasks` | Create a task with a nonblank `title` of up to 200 characters and an optional `completed` boolean. Returns 201 and starts the task at version 1. |
 | `GET /tasks` | List the authenticated company's tasks. |
 | `PATCH /tasks/:id` | Change `title`, `completed`, or both. Returns the updated task with its incremented version, or 404 if the company has no task with that ID. |
+| `POST /imports` | Import task updates from a CSV body. Returns the batch ID and a snapshot of each task's previous values and resulting version. |
+
+The import endpoint accepts a `text/csv` body with a header row. The required column is `task_id`; include `title`, `completed`, or both to set new values. All updates and their snapshots are saved in one transaction.
+
+```csv
+task_id,title,completed
+a1b2c3d4-...,Revised title,true
+e5f6a7b8-...,Another update,false
+```
 
 ```sh
 curl --fail-with-body http://127.0.0.1:3000/tasks \
   -H 'Authorization: Bearer local-acme-task-token' \
   -H 'Content-Type: application/json' \
   -d '{"title":"Review the backlog"}'
+```
+
+Import tasks from a CSV file:
+
+```sh
+curl --fail-with-body http://127.0.0.1:3000/imports \
+  -H 'Authorization: Bearer local-acme-task-token' \
+  -H 'Content-Type: text/csv' \
+  --data-binary @updates.csv
 ```
 
 ## Integration tests
