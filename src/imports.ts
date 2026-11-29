@@ -176,7 +176,7 @@ export function registerImportRoutes(app: FastifyInstance, db: Pool) {
        FROM (
          SELECT DISTINCT ON (task_id)
            task_id, previous_title, previous_completed, previous_version,
-           (SELECT MAX(s2.imported_version) FROM task_snapshots s2 WHERE s2.batch_id = $1 AND s2.task_id = task_snapshots.task_id) AS imported_version
+           MAX(imported_version) OVER (PARTITION BY task_id) AS imported_version
          FROM task_snapshots
          WHERE batch_id = $1
          ORDER BY task_id, previous_version
