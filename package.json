@@ -8,7 +8,9 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "db:migrate": "node dist/src/migrate.js"
+    "db:migrate": "node dist/src/migrate.js",
+    "db:seed": "node dist/src/seed.js",
+    "start": "node dist/src/server.js"
   },
   "dependencies": {
     "fastify": "^5.11.3",
