@@ -11,7 +11,8 @@
     "db:migrate": "node dist/src/migrate.js",
     "db:seed": "node dist/src/seed.js",
     "start": "node dist/src/server.js",
-    "test": "npm run build && node --test dist/test/tasks.integration.test.js"
+    "test": "npm run build && node --test dist/test/tasks.integration.test.js",
+    "restore:worker": "node dist/src/worker.js"
   },
   "dependencies": {
     "csv-parse": "^7.0.3",

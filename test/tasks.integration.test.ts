@@ -5,6 +5,7 @@ import { Pool } from 'pg';
 import { buildApp } from '../src/app';
 import { migrate } from '../src/migrate';
 import { localIdentities, seedLocalCompanies } from '../src/seed';
+import { runRestoreWorker } from '../src/worker';
 
 interface Task {
   id: string;
@@ -659,4 +660,155 @@ test('CSV import rejects invalid titles without applying earlier rows', async ()
     assert.deepEqual(tasks.find(({ id }) => id === first.id), first);
     assert.deepEqual(tasks.find(({ id }) => id === second.id), second);
   }
+});
+
+// --- Milestone 5: restore worker tests ---
+
+interface JobResult {
+  job_id: string;
+  batch_id: string;
+  status: string;
+  items: number;
+}
+
+interface JobStatus {
+  job_id: string;
+  status: string;
+  items: Array<{ task_id: string; status: string; restored_version: number | null }>;
+}
+
+async function createJob(company: keyof typeof localIdentities, batchId: string, taskIds: string[]) {
+  return app.inject({
+    method: 'POST',
+    url: `/imports/${batchId}/restore-jobs`,
+    headers: headers(company),
+    payload: { task_ids: taskIds },
+  });
+}
+
+async function getJobStatus(company: keyof typeof localIdentities, batchId: string, jobId: string) {
+  return app.inject({
+    method: 'GET',
+    url: `/imports/${batchId}/restore-jobs/${jobId}`,
+    headers: headers(company),
+  });
+}
+
+test('worker resumes an interrupted job without restoring already-processed tasks twice', async () => {
+  const task1 = await createTask('acme', 'Worker resume A');
+  const task2 = await createTask('acme', 'Worker resume B');
+  const csv = `task_id,title\n${task1.id},Imported A\n${task2.id},Imported B`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const jobRes = await createJob('acme', batchId, [task1.id, task2.id]);
+  assert.equal(jobRes.statusCode, 201, jobRes.body);
+  const { job_id: jobId } = jobRes.json<JobResult>();
+
+  // Process only one item then stop.
+  const first = await runRestoreWorker(db, jobId, 1);
+  assert.equal(first, 1);
+
+  // Job should still be running.
+  const mid = await getJobStatus('acme', batchId, jobId);
+  assert.equal(mid.json<JobStatus>().status, 'running');
+
+  // Resume and finish the rest.
+  const second = await runRestoreWorker(db, jobId);
+  assert.equal(second, 1);
+
+  const done = await getJobStatus('acme', batchId, jobId);
+  const status = done.json<JobStatus>();
+  assert.equal(status.status, 'completed');
+  assert.equal(status.items.filter((i) => i.status === 'restored').length, 2);
+
+  // Versions incremented exactly once each.
+  const tasks = await listTasks('acme');
+  assert.equal(tasks.find(({ id }) => id === task1.id)!.version, 3);
+  assert.equal(tasks.find(({ id }) => id === task2.id)!.version, 3);
+});
+
+test('competing workers do not process the same item twice', async () => {
+  const task1 = await createTask('acme', 'Compete A');
+  const task2 = await createTask('acme', 'Compete B');
+  const csv = `task_id,title\n${task1.id},Imported compete A\n${task2.id},Imported compete B`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const jobRes = await createJob('acme', batchId, [task1.id, task2.id]);
+  const { job_id: jobId } = jobRes.json<JobResult>();
+
+  // Two workers each grab one item.
+  const [countA, countB] = await Promise.all([
+    runRestoreWorker(db, jobId),
+    runRestoreWorker(db, jobId),
+  ]);
+  assert.equal(countA + countB, 2);
+
+  const done = await getJobStatus('acme', batchId, jobId);
+  const status = done.json<JobStatus>();
+  assert.equal(status.status, 'completed');
+  assert.equal(status.items.filter((i) => i.status === 'restored').length, 2);
+
+  const tasks = await listTasks('acme');
+  assert.equal(tasks.find(({ id }) => id === task1.id)!.version, 3);
+  assert.equal(tasks.find(({ id }) => id === task2.id)!.version, 3);
+});
+
+test('worker records conflict when task was edited before processing', async () => {
+  const task = await createTask('acme', 'Worker conflict');
+  const csv = `task_id,title\n${task.id},Imported worker conflict`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  await app.inject({
+    method: 'PATCH',
+    url: `/tasks/${task.id}`,
+    headers: headers('acme'),
+    payload: { title: 'Edited before worker' },
+  });
+
+  const jobRes = await createJob('acme', batchId, [task.id]);
+  const { job_id: jobId } = jobRes.json<JobResult>();
+
+  await runRestoreWorker(db, jobId);
+
+  const done = await getJobStatus('acme', batchId, jobId);
+  const status = done.json<JobStatus>();
+  assert.equal(status.status, 'completed');
+  assert.equal(status.items[0].status, 'conflict');
+
+  const unchanged = (await listTasks('acme')).find(({ id }) => id === task.id)!;
+  assert.equal(unchanged.title, 'Edited before worker');
+});
+
+test('restore job returns 404 for another company\'s batch', async () => {
+  const task = await createTask('globex', 'Globex worker');
+  const csv = `task_id,title\n${task.id},Imported globex worker`;
+  const importRes = await importCsv('globex', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const jobRes = await createJob('acme', batchId, [task.id]);
+  assert.equal(jobRes.statusCode, 404, jobRes.body);
+});
+
+test('worker persists outcomes in restore_outcomes table', async () => {
+  const task = await createTask('acme', 'Worker outcome persist');
+  const csv = `task_id,title\n${task.id},Imported outcome persist`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const jobRes = await createJob('acme', batchId, [task.id]);
+  const { job_id: jobId } = jobRes.json<JobResult>();
+
+  await runRestoreWorker(db, jobId);
+
+  const { rows } = await db.query<{ task_id: string; status: string; restored_version: number }>(
+    'SELECT task_id, status, restored_version FROM restore_outcomes WHERE batch_id = $1 ORDER BY task_id',
+    [batchId],
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].task_id, task.id);
+  assert.equal(rows[0].status, 'restored');
+  assert.equal(rows[0].restored_version, 3);
 });

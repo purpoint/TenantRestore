@@ -42,6 +42,8 @@ Send the token in the `Authorization: Bearer <token>` header. The server looks u
 | `POST /imports` | Import task updates from a CSV body. Returns the batch ID and a snapshot of each task's previous values and resulting version. |
 | `GET /imports/:batchId/restore-preview` | Preview which imported tasks are eligible for restore and which have conflicts. Read-only. |
 | `POST /imports/:batchId/restore` | Restore approved tasks to their pre-import values. Returns each task's outcome: `restored` or `conflict`. |
+| `POST /imports/:batchId/restore-jobs` | Queue a restore job for background processing. Returns the job ID and item count. |
+| `GET /imports/:batchId/restore-jobs/:jobId` | Check job progress and per-task outcomes. |
 
 The import endpoint accepts a `text/csv` body with a header row. The required column is `task_id`; include `title`, `completed`, or both to set new values. All updates and their snapshots are saved in one transaction.
 
@@ -88,6 +90,33 @@ curl --fail-with-body http://127.0.0.1:3000/imports/BATCH_ID/restore \
 ```
 
 Send the task IDs you want to restore. Each task is restored to its pre-import values only if its current version still matches the version the import wrote. Otherwise it is recorded as a `conflict` and left unchanged. All updates and outcomes are saved in one transaction. A repeated request for the same task returns `conflict` because the version already moved past the imported one.
+
+Queue a restore job for background processing:
+
+```sh
+curl --fail-with-body http://127.0.0.1:3000/imports/BATCH_ID/restore-jobs \
+  -H 'Authorization: Bearer local-acme-task-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"task_ids":["TASK_UUID_1","TASK_UUID_2"]}'
+```
+
+The response includes the `job_id`. Run the worker to process the queued items:
+
+```sh
+npm run build
+npm run restore:worker -- JOB_ID
+```
+
+The worker processes one task per transaction using `FOR UPDATE SKIP LOCKED`. If it crashes, restart it with the same job ID and it resumes from where it left off. Multiple workers can process the same job concurrently without duplicating work.
+
+Check job progress:
+
+```sh
+curl --fail-with-body http://127.0.0.1:3000/imports/BATCH_ID/restore-jobs/JOB_ID \
+  -H 'Authorization: Bearer local-acme-task-token'
+```
+
+The response includes the job `status` (`pending`, `running`, or `completed`) and each item's outcome.
 
 ## Integration tests
 
