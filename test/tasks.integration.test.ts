@@ -415,6 +415,146 @@ test('restore preview does not modify task values or versions', async () => {
   assert.deepEqual(after, before);
 });
 
+// --- Milestone 4: restore tests ---
+
+interface RestoreResult {
+  batch_id: string;
+  outcomes: Array<{
+    task_id: string;
+    status: 'restored' | 'conflict';
+    restored_version?: number;
+  }>;
+}
+
+async function restoreTasks(company: keyof typeof localIdentities, batchId: string, taskIds: string[]) {
+  return app.inject({
+    method: 'POST',
+    url: `/imports/${batchId}/restore`,
+    headers: headers(company),
+    payload: { task_ids: taskIds },
+  });
+}
+
+test('restore reverts a task to pre-import values and increments version', async () => {
+  const task = await createTask('acme', 'Original restore');
+  const csv = `task_id,title,completed\n${task.id},Imported restore,true`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const response = await restoreTasks('acme', batchId, [task.id]);
+  assert.equal(response.statusCode, 200, response.body);
+
+  const result = response.json<RestoreResult>();
+  assert.equal(result.outcomes.length, 1);
+  assert.equal(result.outcomes[0].task_id, task.id);
+  assert.equal(result.outcomes[0].status, 'restored');
+  assert.equal(result.outcomes[0].restored_version, 3);
+
+  const restored = (await listTasks('acme')).find(({ id }) => id === task.id)!;
+  assert.equal(restored.title, 'Original restore');
+  assert.equal(restored.completed, false);
+  assert.equal(restored.version, 3);
+});
+
+test('restore records conflict when task was edited after import', async () => {
+  const task = await createTask('acme', 'Pre-edit restore');
+  const csv = `task_id,title\n${task.id},Imported edit`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  await app.inject({
+    method: 'PATCH',
+    url: `/tasks/${task.id}`,
+    headers: headers('acme'),
+    payload: { title: 'Post-import manual edit' },
+  });
+
+  const response = await restoreTasks('acme', batchId, [task.id]);
+  assert.equal(response.statusCode, 200, response.body);
+
+  const result = response.json<RestoreResult>();
+  assert.equal(result.outcomes[0].status, 'conflict');
+  assert.equal(result.outcomes[0].restored_version, undefined);
+
+  const unchanged = (await listTasks('acme')).find(({ id }) => id === task.id)!;
+  assert.equal(unchanged.title, 'Post-import manual edit');
+  assert.equal(unchanged.version, 3);
+});
+
+test('restore handles mixed restored and conflicted tasks in one batch', async () => {
+  const eligible = await createTask('acme', 'Will restore');
+  const conflicted = await createTask('acme', 'Will conflict');
+  const csv = `task_id,title\n${eligible.id},Imported eligible\n${conflicted.id},Imported conflicted`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  await app.inject({
+    method: 'PATCH',
+    url: `/tasks/${conflicted.id}`,
+    headers: headers('acme'),
+    payload: { title: 'Edited after import' },
+  });
+
+  const response = await restoreTasks('acme', batchId, [eligible.id, conflicted.id]);
+  const result = response.json<RestoreResult>();
+
+  const restoredOutcome = result.outcomes.find((o) => o.task_id === eligible.id)!;
+  assert.equal(restoredOutcome.status, 'restored');
+  assert.equal(restoredOutcome.restored_version, 3);
+
+  const conflictOutcome = result.outcomes.find((o) => o.task_id === conflicted.id)!;
+  assert.equal(conflictOutcome.status, 'conflict');
+
+  const tasks = await listTasks('acme');
+  assert.equal(tasks.find(({ id }) => id === eligible.id)!.title, 'Will restore');
+  assert.equal(tasks.find(({ id }) => id === conflicted.id)!.title, 'Edited after import');
+});
+
+test('restore returns 404 for another company\'s batch', async () => {
+  const task = await createTask('globex', 'Globex restore');
+  const csv = `task_id,title\n${task.id},Imported globex`;
+  const importRes = await importCsv('globex', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const response = await restoreTasks('acme', batchId, [task.id]);
+  assert.equal(response.statusCode, 404, response.body);
+});
+
+test('repeated restore cannot restore a task twice', async () => {
+  const task = await createTask('acme', 'Restore once');
+  const csv = `task_id,title\n${task.id},Imported once`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  const first = await restoreTasks('acme', batchId, [task.id]);
+  assert.equal(first.json<RestoreResult>().outcomes[0].status, 'restored');
+
+  const second = await restoreTasks('acme', batchId, [task.id]);
+  assert.equal(second.json<RestoreResult>().outcomes[0].status, 'conflict');
+
+  const task2 = (await listTasks('acme')).find(({ id }) => id === task.id)!;
+  assert.equal(task2.title, 'Restore once');
+  assert.equal(task2.version, 3);
+});
+
+test('restore outcomes are persisted in the database', async () => {
+  const task = await createTask('acme', 'Persist outcome');
+  const csv = `task_id,title\n${task.id},Imported persist`;
+  const importRes = await importCsv('acme', csv);
+  const batchId = importRes.json<ImportResult>().batch_id;
+
+  await restoreTasks('acme', batchId, [task.id]);
+
+  const { rows } = await db.query<{ task_id: string; status: string; restored_version: number }>(
+    'SELECT task_id, status, restored_version FROM restore_outcomes WHERE batch_id = $1',
+    [batchId],
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].task_id, task.id);
+  assert.equal(rows[0].status, 'restored');
+  assert.equal(rows[0].restored_version, 3);
+});
+
 test('CSV import rejects invalid titles without applying earlier rows', async () => {
   const first = await createTask('acme', 'Before valid row');
   const second = await createTask('acme', 'Before invalid row');
