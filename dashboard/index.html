@@ -12,7 +12,7 @@
   <a class="skip" href="#main">Skip to workspace</a>
   <header class="appbar">
     <div class="appbar-inner">
-      <a class="brand" href="/" aria-label="TenantRestore home"><span class="brand-mark" aria-hidden="true">↶</span>TenantRestore</a>
+      <a class="brand" href="/" aria-label="TenantRestore home"><span class="brand-mark" aria-hidden="true"><i></i></span>TenantRestore</a>
       <nav id="app-nav" class="app-nav" aria-label="Main navigation" hidden>
         <button type="button" data-view="workspace" aria-pressed="true">Restore workspace</button>
         <button type="button" data-view="tasks" aria-pressed="false">Company tasks</button>
@@ -36,31 +36,37 @@
     </section>
     <p id="loading" role="status">Opening TenantRestore…</p>
     <section id="workspace-view" aria-labelledby="page-title" hidden>
-      <header class="page-intro">
-        <div>
-          <h1 id="page-title">Undo a CSV import</h1>
-          <p>Review what changed, restore the tasks you choose, and keep newer edits.</p>
+      <div class="workspace-layout">
+        <div class="workspace-intro">
+          <header>
+            <h1 id="page-title">Undo a<br> CSV import.</h1>
+            <p>Restore the tasks you choose. Edits made after the import stay in place.</p>
+          </header>
+          <button type="button" class="button demo-action" id="demo"><span aria-hidden="true">▶</span> Run guided demo</button>
+          <nav class="steps" aria-label="Restore steps">
+            <button type="button" data-stage="import" aria-current="step"><span class="step-number">1</span><span class="step-detail"><strong id="import-step-label">Import</strong><small>Add or open a batch</small></span></button>
+            <button type="button" data-stage="review" disabled><span class="step-number">2</span><span class="step-detail"><strong>Review</strong><small>Compare task versions</small></span></button>
+            <button type="button" data-stage="result" disabled><span class="step-number">3</span><span class="step-detail"><strong>Result</strong><small>See what was restored</small></span></button>
+          </nav>
         </div>
-        <button type="button" class="button primary" id="demo"><span aria-hidden="true">▶</span> Run guided demo</button>
-      </header>
-      <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-      <div id="workflow" class="workspace">
-        <nav class="steps" aria-label="Restore steps">
-          <button type="button" data-stage="import" aria-current="step"><span>1</span> <strong id="import-step-label">Import</strong></button>
-          <button type="button" data-stage="review" disabled><span>2</span> Review</button>
-          <button type="button" data-stage="result" disabled><span>3</span> Result</button>
-        </nav>
-
-        <section class="stage" id="import-stage" aria-labelledby="import-title">
-          <div class="import-layout">
-            <div>
-              <div class="stage-heading"><h2 id="import-title">Add your CSV</h2><p id="import-help">Use task IDs from this company to update titles or completion status.</p></div>
+        <div class="workspace-content">
+          <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+          <div id="workflow" class="workspace">
+            <section class="stage" id="import-stage" aria-labelledby="import-title">
+              <div class="stage-heading">
+                <h2 id="import-title">Add your CSV</h2>
+                <p id="import-help">Use task IDs from this company to update titles or completion status.</p>
+              </div>
               <form id="import-form">
+                <div class="file-picker">
+                  <span class="file-mark" aria-hidden="true"></span>
+                  <div><strong>Upload a CSV</strong><p>Choose a file or paste its contents below.</p></div>
+                  <label class="button secondary file-button" for="csv-file">Choose CSV file</label>
+                  <input id="csv-file" class="visually-hidden" type="file" accept=".csv,text/csv">
+                </div>
                 <label for="csv">CSV contents</label>
                 <textarea id="csv" rows="5" placeholder="task_id,title,completed" spellcheck="false" required></textarea>
                 <div class="form-actions">
-                  <label class="button secondary file-button" for="csv-file">Choose CSV file</label>
-                  <input id="csv-file" class="visually-hidden" type="file" accept=".csv,text/csv">
                   <button class="button primary" type="submit">Import and review</button>
                 </div>
               </form>
@@ -71,58 +77,50 @@
                   <div class="field-row"><input id="batch-id" placeholder="Paste a batch ID" required><button class="button secondary" type="submit">Open batch</button></div>
                 </form>
               </details>
-            </div>
-            <aside class="example" aria-labelledby="example-title">
-              <h3 id="example-title">How a task stays safe</h3>
-              <div class="version-flow">
-                <div><span class="version-tag">v1</span><div><strong>Original task</strong><span>Saved before the import.</span></div></div>
-                <div><span class="version-tag">v2</span><div><strong>CSV import</strong><span>Eligible while the task stays at v2.</span></div></div>
-                <div><span class="version-tag edit-tag">v3</span><div><strong>Newer edit</strong><span>Flagged as a conflict and kept.</span></div></div>
+            </section>
+
+            <section class="stage" id="review-stage" aria-labelledby="review-title" hidden>
+              <div class="stage-heading heading-row">
+                <div><h2 id="review-title">Review the import</h2><p id="preview-caption"></p></div>
+                <button id="refresh-preview" class="button secondary" type="button" disabled>Refresh preview</button>
               </div>
-            </aside>
-          </div>
-        </section>
+              <div class="review-toolbar">
+                <div class="tabs" aria-label="Filter preview">
+                  <button type="button" aria-pressed="true" data-filter="all">All tasks</button>
+                  <button type="button" aria-pressed="false" data-filter="eligible">Eligible <span id="eligible">0</span></button>
+                  <button type="button" aria-pressed="false" data-filter="conflict">Conflicts <span id="conflicts">0</span></button>
+                </div>
+              </div>
+              <div class="table-scroll">
+                <table class="review-table">
+                  <thead><tr><th scope="col"><input type="checkbox" id="select-all" aria-label="Select all eligible tasks"></th><th scope="col">Before import</th><th scope="col">Current task</th><th scope="col">Status</th></tr></thead>
+                  <tbody id="preview-rows"></tbody>
+                </table>
+              </div>
+              <div class="stage-footer">
+                <p id="selection-count">0 tasks selected</p>
+                <button class="button primary" id="restore" type="button" disabled>Restore selected</button>
+              </div>
+            </section>
 
-        <section class="stage" id="review-stage" aria-labelledby="review-title" hidden>
-          <div class="stage-heading heading-row">
-            <div><h2 id="review-title">Review the import</h2><p id="preview-caption"></p></div>
-            <button id="refresh-preview" class="button secondary" type="button" disabled>Refresh preview</button>
+            <section class="stage" id="result-stage" aria-labelledby="result-title" hidden>
+              <div class="stage-heading heading-row">
+                <div><h2 id="result-title">Restore result</h2><p id="result-caption"></p></div>
+                <button class="button secondary" id="check-isolation" type="button">Check company isolation</button>
+              </div>
+              <div class="table-scroll">
+                <table class="result-table">
+                  <thead><tr><th scope="col">Task</th><th scope="col">Current title</th><th scope="col">Outcome</th></tr></thead>
+                  <tbody id="result-rows"></tbody>
+                </table>
+              </div>
+              <div class="stage-footer">
+                <p id="result-summary"></p>
+                <button class="button secondary" type="button" data-stage-link="review">Back to review</button>
+              </div>
+            </section>
           </div>
-          <div class="review-toolbar">
-            <div class="tabs" aria-label="Filter preview">
-              <button type="button" aria-pressed="true" data-filter="all">All tasks</button>
-              <button type="button" aria-pressed="false" data-filter="eligible">Eligible <span id="eligible">0</span></button>
-              <button type="button" aria-pressed="false" data-filter="conflict">Conflicts <span id="conflicts">0</span></button>
-            </div>
-          </div>
-          <div class="table-scroll">
-            <table class="review-table">
-              <thead><tr><th scope="col"><input type="checkbox" id="select-all" aria-label="Select all eligible tasks"></th><th scope="col">Before import</th><th scope="col">Current task</th><th scope="col">Status</th></tr></thead>
-              <tbody id="preview-rows"></tbody>
-            </table>
-          </div>
-          <div class="stage-footer">
-            <p id="selection-count">0 tasks selected</p>
-            <button class="button primary" id="restore" type="button" disabled>Restore selected</button>
-          </div>
-        </section>
-
-        <section class="stage" id="result-stage" aria-labelledby="result-title" hidden>
-          <div class="stage-heading heading-row">
-            <div><h2 id="result-title">Restore result</h2><p id="result-caption"></p></div>
-            <button class="button secondary" id="check-isolation" type="button">Check company isolation</button>
-          </div>
-          <div class="table-scroll">
-            <table class="result-table">
-              <thead><tr><th scope="col">Task</th><th scope="col">Current title</th><th scope="col">Outcome</th></tr></thead>
-              <tbody id="result-rows"></tbody>
-            </table>
-          </div>
-          <div class="stage-footer">
-            <p id="result-summary"></p>
-            <button class="button secondary" type="button" data-stage-link="review">Back to review</button>
-          </div>
-        </section>
+        </div>
       </div>
     </section>
 

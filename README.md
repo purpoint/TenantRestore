@@ -1,15 +1,26 @@
 # TenantRestore
 
-Undo a bad CSV import for one company in a shared task tracker. Preview the affected tasks, restore eligible records, and flag newer edits for review.
+TenantRestore undoes a bad CSV task import while preserving newer edits. It saves each task's original values, previews conflicts, and restores only the tasks you approve. Each company can access only its own data.
 
-## Milestones
+**[Try the recruiter demo](https://tenantrestore.onrender.com/)** · **[Open the company app](https://tenantrestore-company.onrender.com/)**
 
-1. Build a TypeScript/Fastify API and PostgreSQL migrations for companies and versioned tasks. Add company-scoped create, list, and edit endpoints with seeded development identities. An integration test must show a user can edit a task from their company and gets 404 for a task from another company.
-2. Add CSV updates and record each task's previous values and the version the import leaves behind.
-3. Preview safe restorations and conflicts without changing tasks.
-4. Apply approved restorations atomically with a version check and record each outcome.
-5. Save batch progress so a crashed worker can resume without applying an undo twice.
-6. Benchmark an import affecting 10,000 tasks across a shared app with 50 companies. Verify isolation, conflict handling, and restart behavior.
+## Try the dashboard
+
+The recruiter demo opens without login and uses sample data. Start with **Run guided demo** to import changes to two tasks and make a newer edit to one of them.
+
+1. In **Review**, compare the original and current titles and versions. The task that still matches its imported version is **Eligible**. The newer edit is a **Conflict**.
+2. Select the eligible task and click **Restore selected**.
+3. In **Result**, confirm the original values were restored and the newer edit was kept. Click **Check company isolation** to see Globex get a `404` when it tries to open Acme's batch.
+
+To use your own sample CSV, create a task in **Company tasks** and copy its ID. Return to **Import** to upload the file or paste its contents. Use **Open an existing batch** to review a batch created from the API.
+
+## How it works
+
+- **Safe restore.** PostgreSQL compares the task's current version with the imported version at write time. A mismatch leaves the task untouched and records a conflict.
+- **Resumable jobs.** The worker commits the task change, outcome, and progress together. A restarted worker skips completed items.
+- **Company access.** The company app uses OpenID Connect sign-in and server-side membership checks. Viewers can inspect tasks and previews. Admins can import and approve restores. The demo runs with a separate database.
+
+The project uses TypeScript, Fastify, PostgreSQL, and a browser dashboard.
 
 ## Local setup
 
@@ -22,16 +33,14 @@ export DATABASE_URL=postgresql://localhost:5432/tenantrestore
 npm run build
 npm run db:migrate
 npm run db:seed
-LOCAL_AUTH=1 npm start
+APP_MODE=demo npm start
 ```
 
-The server listens on `127.0.0.1:3000` by default. Set `PORT` to use another port. Local authentication is for development and uses these seeded companies.
+Open the [local dashboard](http://127.0.0.1:3000/). The server listens on `127.0.0.1:3000` by default. Set `PORT` to use another port.
 
-### Dashboard
+## API quick reference
 
-Open [the local dashboard](http://127.0.0.1:3000/) and select **Run guided demo**. The dashboard opens without a sign-in screen and supplies the selected local company's demo token to the API. The demo creates two tasks, imports changes to both, and edits one afterward. In **Review**, select the eligible task and click **Restore selected**. In **Result**, use **Check company isolation** to see what happens when the other demo company tries to open the batch.
-
-For your own test, create a task in **Company tasks**, use its ID in the CSV, then paste or choose the file in **Import**. Expand **Open an existing batch** to look up a batch from a terminal import.
+The local demo seeds these bearer tokens. The dashboard sends the token automatically when you choose a demo company.
 
 | Company | Bearer token |
 | --- | --- |
